@@ -10,6 +10,13 @@ at least: finding_key, title, description, reported_severity, trace (list of
 "path:line" strings or {"file": ..., "line": ...} objects).
 
 SARIF level mapping: critical/high -> error, medium -> warning, low/info -> note.
+
+The output is validated against the vendored SARIF 2.1.0 JSON schema
+(`sarif-schema-2.1.0.json`, next to this script) before it is written; the
+script exits non-zero if the document does not conform.
+
+Requires the python-jsonschema package: `pip install -r requirements.txt`
+(in this directory).
 """
 import argparse
 import json
@@ -17,12 +24,28 @@ import re
 import sys
 from pathlib import Path
 
+from jsonschema import Draft4Validator
+
 LEVEL = {
     "critical": "error", "high": "error", "medium": "warning",
     "low": "note", "info": "note", "informational": "note",
 }
 
 TRACE_RE = re.compile(r"^(?P<file>[^:]+):(?P<line>\d+)(?::(?P<sym>.*))?$")
+
+SCHEMA_PATH = Path(__file__).resolve().parent / "sarif-schema-2.1.0.json"
+
+
+def validate_document(document, schema_path: Path = SCHEMA_PATH) -> list:
+    """Validate a SARIF document against the vendored SARIF 2.1.0 schema.
+
+    The schema declares draft-04, so `Draft4Validator` is used directly.
+    `format` stays an annotation, as draft-04 permits. Returns the list of
+    violation messages (`$.json.path: message`), empty when the document
+    conforms.
+    """
+    schema = json.loads(schema_path.read_text())
+    return [f"{error.json_path}: {error.message}" for error in Draft4Validator(schema).iter_errors(document)]
 
 
 def trace_locations(trace):
@@ -67,12 +90,12 @@ def finding_to_result(f: dict, tool_name: str) -> dict:
     return result
 
 
-def main() -> int:
+def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("artifacts_dir")
     ap.add_argument("--out", default="findings.sarif")
     ap.add_argument("--include-drafts", action="store_true")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     base = Path(args.artifacts_dir)
     dirs = [base / "submitted"]
@@ -116,6 +139,13 @@ def main() -> int:
             "results": results,
         }],
     }
+    violations = validate_document(sarif)
+    if violations:
+        print(f"generated SARIF does not conform to {SCHEMA_PATH.name}:", file=sys.stderr)
+        for v in violations:
+            print(f"  {v}", file=sys.stderr)
+        return 2
+
     Path(args.out).write_text(json.dumps(sarif, indent=2))
     print(f"wrote {len(results)} result(s) to {args.out}")
     return 0
