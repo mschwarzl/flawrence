@@ -27,6 +27,7 @@ pub mod coverage;
 pub mod event_log;
 pub mod memory;
 pub mod prewarm;
+pub mod run_manifest;
 pub mod runtime;
 pub mod salvage;
 pub mod scheduling;

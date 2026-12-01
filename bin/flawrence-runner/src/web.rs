@@ -225,6 +225,9 @@ struct Start {
     query: String,
     #[serde(default = "default_web_ui")]
     web_ui: bool,
+    /// Continue the interrupted run in `artifacts` instead of starting a new one.
+    #[serde(default)]
+    resume: bool,
     #[serde(flatten)]
     environment: Environment,
 }
@@ -422,6 +425,9 @@ fn command(
         .stdout(log.try_clone()?)
         .stderr(log.try_clone()?)
         .kill_on_drop(true);
+    if input.resume {
+        command.arg("--resume");
+    }
     if input.web_ui {
         command.args([
             "--web-ui",
@@ -1071,6 +1077,29 @@ FLAWRENCE_WEB_PASSWORD=never-pass-this
     }
 
     #[test]
+    fn resume_choice_adds_the_runner_flag_and_defaults_to_off() {
+        let directory = tempdir().unwrap();
+        let log = File::create(directory.path().join("launcher.log")).unwrap();
+        let mut input: Start = serde_json::from_value(serde_json::json!({
+            "directory": directory.path(),
+            "artifacts": directory.path(),
+            "agent": "test",
+            "query": "test"
+        }))
+        .unwrap();
+        assert!(!input.resume);
+        for enabled in [false, true] {
+            input.resume = enabled;
+            let command =
+                command(&app("unused".into()), &input, &HashMap::new(), 3000, &log).unwrap();
+            assert_eq!(
+                command.as_std().get_args().any(|arg| arg == "--resume"),
+                enabled
+            );
+        }
+    }
+
+    #[test]
     fn structured_launch_removes_inherited_controls_and_skips_dotenv_reload() {
         let directory = tempdir().unwrap();
         let log = File::create(directory.path().join("launcher.log")).unwrap();
@@ -1080,6 +1109,7 @@ FLAWRENCE_WEB_PASSWORD=never-pass-this
             agent: "test".into(),
             query: "test".into(),
             web_ui: true,
+            resume: false,
             environment: Environment {
                 env: "MAX_TOKENS=999999".into(),
                 controls: Some(HashMap::from([("MAX_TOKENS".into(), "65536".into())])),
@@ -1280,6 +1310,7 @@ while :; do sleep 0.05; done
             agent: "security-review".into(),
             query: "--not-an-option\n$(touch injected)\nline three".into(),
             web_ui: true,
+            resume: false,
             environment: Environment {
                 env: format!(
                     "FLAWRENCE_AGENTS_DIR='{}'\nCAPTURE_DIR='{}'\nFLAWRENCE_MODEL=custom/model",

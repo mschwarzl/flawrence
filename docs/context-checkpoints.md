@@ -47,3 +47,34 @@ Without that grant, an agent that runs out of context stops with an error.
 
 A checkpoint keeps what the agent wrote down, not everything it knew.
 Agents should store exact evidence in artifacts and mark open hypotheses as such.
+
+## Resuming a run
+
+A run that was killed, froze or crashed can continue from its checkpoints.
+Run the same command again and add `--resume`.
+
+```sh
+flawrence-runner --agent security-review --directory ./target \
+  --artifacts ./findings --resume "Review this codebase"
+```
+
+`--resume` needs `--artifacts` and a single run, so it cannot be combined with `--concurrent`, `--runs` or `--schedule`.
+It reads `run.json` in the artifacts directory, which the runner writes when a run starts.
+
+| State of the directory | What `--resume` does |
+| --- | --- |
+| No `run.json` | Starts a new run. |
+| Run finished normally | Prints that the run is complete and exits. |
+| Run stopped, froze or was interrupted | Continues it. |
+| Different agent, query, directory or target commit | Refuses, so it never continues the wrong run. |
+| Another runner is using the directory | Refuses. |
+
+The runner loads the files the earlier run wrote and restarts the root agent from its latest complete checkpoint.
+Subagents are not restored.
+The root agent spawns again the ones that were still running, and keeps the findings that were already saved.
+A run that stopped before the root agent saved its first checkpoint cannot be resumed.
+Run it again without `--resume`.
+
+A run counts as finished when the root agent returned and no subagent was cancelled by Ctrl+C.
+Pressing Ctrl+C twice cancels subagents, so that run stays resumable.
+Token and cost counters start again from zero, so budget limits apply to the resumed part only.

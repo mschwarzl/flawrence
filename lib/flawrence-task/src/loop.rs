@@ -1115,6 +1115,9 @@ impl TaskLoop {
         self.task
             .messages
             .push(ChatMessage::user(self.task.query.clone()));
+        if let Some(resumed) = checkpoint::restore(&self.task).await {
+            self.task.messages.push(ChatMessage::user(resumed));
+        }
 
         let tools = self.build_tools();
         let model = self.task.config.model.clone();

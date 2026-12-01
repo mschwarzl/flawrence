@@ -818,7 +818,7 @@ fn cached_facts_path(artifacts_dir: &Path) -> PathBuf {
 }
 
 /// The target's HEAD, or `None` when it is not a git repository.
-fn target_commit(root: &Path) -> Option<String> {
+pub(crate) fn target_commit(root: &Path) -> Option<String> {
     crate::workspace_patch::git(root, &["rev-parse", "HEAD"])
         .ok()
         .map(|out| out.trim().to_string())
