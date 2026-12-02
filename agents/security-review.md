@@ -20,6 +20,7 @@ tool_configs:
     read:
       - checkpoint_*
       - attack_surface
+      - coverage_ledger
       - threat_model
       - test_idiom
       - vulnerability_*
@@ -62,29 +63,9 @@ a successful PoC, or a passing patch verification, and do not change existing sc
 
 4. **Before the fan-out, confirm both bootstrap artifacts exist.** `artifact` with operation `list` must show `threat_model` and `test_idiom`. If `test_idiom` is missing, step 3 did not run or died before writing — launch it now and wait. Do not start the fan-out without it: every research agent is told to read it, so its absence costs a hard tool error and a rediscovered build on each of them, multiplied by however many agents you are about to launch. Skipping this step is silent, and its cost lands entirely on the agents that come after you.
 
-5. Read the `attack_surface` artifact. Launch a separate **vulnerability-research** subagent for EVERY code path in the attack surface (this usually means EVERY class method and function within the scope). Do not group together similar items from the attack surface report.
-   Count the table rows that name a concrete symbol — that count is your target number of agents.
-   Ignore section headers, category rows and thematic ordering: they are presentation, not units of
-   work. Launching one agent per theme instead of one per row is the most damaging mistake available
-   to you, because everything inside a theme you did not name goes unexamined while the review reads
-   as complete.
-   **One agent per row, always — however many rows there are.** The runtime's
-   `FLAWRENCE_MAX_PARALLEL_AGENTS` limit controls how many direct subagents run at once,
-   not how many you launch. Launch the highest-value rows first — reachable
-   by the least privileged attacker, closest to untrusted input, most complex — then keep launching
-   further batches until every row has had its own agent. Never assign multiple rows
-   to an agent to fit the concurrency limit.
-   Never hand one agent several rows to save a slot. An agent given three rows splits one context
-   window three ways and reports at a third of the depth; measured against one-row agents it finds
-   roughly a third as much. Two rows per agent has cost a review two thirds of its findings while
-   every row still appeared "owned" in the accounting. Batching costs wall-clock. Pairing costs
-   findings, and hides that it did.
-   The runtime queues direct subagents when its slots are full. Their validation children
-   do not consume those slots. Do not confuse concurrency with total coverage.
-   Whatever you do, the final report MUST state how many rows the attack surface listed, how many
-   agents you launched, how many rows each agent was given, and name every row no agent examined.
-   A review that silently covers a third of the surface is worse than one that covers a third and
-   says so. For each subagent, provide ONLY the specific code path to review (name, location, description, attacker access level). Pass the location as the complete repo-relative path — if the attack-surface row abbreviated it (`kxs/.../DerDecoder.kt`), resolve it with `glob_files` once and pass the real path, rather than making every agent rediscover it. Research agents will automatically read the threat model, write finding artifacts, and spawn validation agents.
+5. Read the `coverage_ledger` artifact. The runtime builds it from the finished `attack_surface` table: one row per table entry, each with an id and a state. Launch a separate **vulnerability-research** subagent for EVERY row with `spawn_task`, passing `agent_name` `vulnerability-research`, the row's `row_id`, and an empty `query`. The runtime builds the query from the row. Never combine rows: an agent given several rows reviews each at a fraction of the depth.
+   `FLAWRENCE_MAX_PARALLEL_AGENTS` controls how many direct subagents run at once, not how many you launch. The runtime queues the rest. Launch the highest-value rows first — reachable by the least privileged attacker, closest to untrusted input, most complex — in batches of up to 25 calls per response.
+   You cannot finish while any row is neither done nor failed. If you stop launching rows, the runtime reviews the remaining ones itself. The final report gets a generated coverage section; do not write your own row counts.
 
 6. Wait for ALL research agents to complete. This implicitly waits for all validation agents they spawned.
 

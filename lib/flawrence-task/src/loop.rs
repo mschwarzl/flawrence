@@ -8,6 +8,7 @@ use std::io::Write;
 use std::sync::Arc;
 use tracing::info;
 
+use flawrence_tool::coverage::{self, CoverageGuard, GuardAction};
 use flawrence_tool::event_log::{TaskEvent, ToolCallSummary};
 use flawrence_tool::runtime::RuntimeContext;
 use flawrence_tool::{TaskSpawner, ToolContext, registry};
@@ -304,6 +305,8 @@ pub struct TaskLoop {
     /// its todos (e.g. a tooling quirk) still returns a result to its parent
     /// instead of looping until `MAX_ITERATIONS` and hard-failing.
     todo_block_count: u32,
+    /// Decides how the root responds when it tries to finish with attack-surface rows left.
+    coverage_guard: CoverageGuard,
 }
 
 /// Max consecutive todo exit-guard blocks before the guard releases the agent.
@@ -321,10 +324,12 @@ impl TaskLoop {
             &task.config,
             task.title.as_deref(),
         );
+        let coverage_block_limit = runtime.config.coverage_block_limit;
         Self {
             runtime,
             task,
             todo_block_count: 0,
+            coverage_guard: CoverageGuard::new(coverage_block_limit),
         }
     }
 
@@ -914,6 +919,55 @@ impl TaskLoop {
         self.task
             .messages
             .push(ChatMessage::tool(MessageContent::from_parts(parts)));
+    }
+
+    /// Hold the root back until every attack-surface row is `Done` or `Failed`.
+    ///
+    /// Returns true when the root may finish. When the model keeps trying to stop without
+    /// reviewing rows, the harness reviews the remaining ones itself and returns false so the
+    /// model sees the results. A shutdown releases the guard, since no new agents can start.
+    async fn check_coverage_complete(&mut self) -> bool {
+        let coverage = &self.runtime.coverage;
+        if !coverage.is_active()
+            || self
+                .runtime
+                .shutdown
+                .at_least(flawrence_tool::shutdown::CONSOLIDATE)
+        {
+            return true;
+        }
+        match self.coverage_guard.step(coverage.unfinished()) {
+            GuardAction::Release => true,
+            GuardAction::Block => {
+                info!("Exit blocked: attack-surface rows remain");
+                self.task
+                    .messages
+                    .push(ChatMessage::user(coverage::blocked_message(coverage)));
+                false
+            }
+            GuardAction::Drain => {
+                info!("Reviewing the remaining attack-surface rows from the harness");
+                let ctx = ToolContext::new(
+                    self.runtime.clone(),
+                    self.task.config.clone(),
+                    self.task.hierarchy(),
+                    self.task.todo_list.clone(),
+                    self.task.artifact_store.clone(),
+                    self.task.event_log.clone(),
+                    self.task.run_usage.clone(),
+                    self.task.task_id.clone(),
+                    make_task_spawner(),
+                );
+                let usage = coverage::drain(&ctx).await;
+                self.task.usage.lock().unwrap().merge(&usage);
+                self.task.messages.push(ChatMessage::user(
+                    "The harness reviewed the remaining attack-surface rows itself because they \
+                     were not being launched. Their findings are in the artifacts. Continue with \
+                     the steps after the research fan-out.",
+                ));
+                false
+            }
+        }
     }
 
     /// Check if all todos are complete. If not, push a nudge message and return false.
@@ -1562,16 +1616,24 @@ impl TaskLoop {
                     continue;
                 }
 
+                if is_root && !self.check_coverage_complete().await {
+                    continue;
+                }
                 // Exit guard: check todos before allowing completion
                 if !self.check_todos_complete().await {
                     continue;
                 }
-                let content = response
+                let mut content = response
                     .content
                     .first_text()
-                    .expect("retry loop guarantees content");
+                    .expect("retry loop guarantees content")
+                    .to_string();
+                if is_root && let Some(summary) = self.runtime.coverage.summary() {
+                    content.push_str("\n\n");
+                    content.push_str(&summary);
+                }
                 return Ok(TaskOutput {
-                    response: content.to_string(),
+                    response: content,
                     usage: self.task.output_usage(),
                     attributed_usage: self.task.attributed_usage(),
                     elapsed_secs: start_time.elapsed().as_secs_f64(),

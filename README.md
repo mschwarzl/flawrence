@@ -140,6 +140,8 @@ These are the ones you will most likely need.
 | `MAX_COST_USD` | Stop the run at this cost. |
 | `MAX_ITERATIONS` | Turns per agent. Default 500. |
 | `FLAWRENCE_MAX_PARALLEL_AGENTS` | Research agents that run at the same time. Default 40. |
+| `FLAWRENCE_MAX_ROW_ATTEMPTS` | Reviews an attack surface row gets before it is recorded as failed. Default 2. |
+| `FLAWRENCE_COVERAGE_BLOCK_LIMIT` | Times the root agent may try to finish with rows left and no progress before the runner reviews the remaining rows itself. Default 3. |
 | `FLAWRENCE_WORKTREE_ISOLATION` | Give every agent that writes files its own git worktree. |
 | `FLAWRENCE_AGENT_MEMORY_MB` | Memory watchdog per agent tree. See [docs/agent-memory.md](docs/agent-memory.md). |
 | `TRAILMARK_BIN` | Path to [trailmark](https://github.com/trailofbits/trailmark) for call graphs. |

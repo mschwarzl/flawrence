@@ -185,7 +185,7 @@ impl ToolContext {
         // for in-flight work to stop, dropping the `child` future cancels the
         // whole subtree it is running, mid-request, and the parent loop gets a
         // plain result back so it can proceed straight to consolidation.
-        let output = tokio::select! {
+        let mut output = tokio::select! {
             biased;
             result = child => result?,
             () = self.runtime.shutdown.reached(crate::shutdown::CONSOLIDATE) => {
@@ -195,6 +195,12 @@ impl ToolContext {
                 ))
             }
         };
+
+        if agent_name == crate::coverage::ATTACK_SURFACE_AGENT
+            && let Some(note) = crate::coverage::freeze_from_store(self).await
+        {
+            output.response.push_str(&note);
+        }
 
         self.event_log
             .emit(

@@ -105,6 +105,8 @@ pub struct RuntimeContext {
     /// this once at construction means subagents inherit the same values as
     /// the main agent without per-level forwarding.
     pub arg_overrides: HashMap<String, String>,
+    /// Per-row review state for the attack surface, empty until it is frozen.
+    pub coverage: crate::coverage::Coverage,
 }
 
 impl RuntimeContext {
@@ -147,6 +149,7 @@ impl RuntimeContext {
                 Err(e) => tracing::warn!("Failed to fetch model pricing: {e}"),
             }
         }
+        let max_row_attempts = config.max_row_attempts;
         let git_info = GitInfo::resolve(&base_directory);
         let worktrees = Arc::new(WorktreeManager::new(
             base_directory.clone(),
@@ -197,6 +200,7 @@ impl RuntimeContext {
             build_systems,
             global_usage: UsageByModel::new_shared(),
             arg_overrides,
+            coverage: crate::coverage::Coverage::new(max_row_attempts),
             shutdown: Arc::new(crate::shutdown::ShutdownSignal::new()),
         }))
     }
