@@ -15,6 +15,7 @@ use flawrence_tool::shutdown::CONSOLIDATE;
 
 use super::r#loop::BudgetError;
 use super::run_task;
+use crate::checkpoint;
 use crate::ui::JobRegistry;
 
 /// Result from a single spawned run, including artifact metadata.
@@ -428,21 +429,26 @@ impl TaskPool {
             };
             artifact_store.write().await.seed_shared_claims();
             if let Some(manifest) = &resume {
-                let prefix = format!("checkpoint_{}_", manifest.task_id.replace('-', "_"));
-                let has_checkpoint = artifact_store
-                    .read()
-                    .await
-                    .keys()
-                    .iter()
-                    .any(|key| key.starts_with(&prefix));
-                if !has_checkpoint {
-                    return failed(
-                        anyhow::anyhow!(
-                            "cannot resume: the root agent saved no checkpoint before it stopped. \
-                             Run again without --resume."
-                        ),
-                        event_log,
-                    );
+                let (attack_surface, saved_ledger, has_checkpoint) = {
+                    let store = artifact_store.read().await;
+                    let prefix = format!("checkpoint_{}_", manifest.task_id.replace('-', "_"));
+                    (
+                        store.read("attack_surface").map(str::to_string).ok(),
+                        store.read("coverage_ledger").map(str::to_string).ok(),
+                        store.keys().iter().any(|key| key.starts_with(&prefix)),
+                    )
+                };
+                if let Some(attack_surface) = attack_surface {
+                    let report = runtime
+                        .coverage
+                        .restore(&attack_surface, &saved_ledger.unwrap_or_default());
+                    info!(rows = report.total, "Restored the coverage ledger");
+                }
+                if !has_checkpoint
+                    && let Err(error) =
+                        checkpoint::synthesize(&artifact_store, &manifest.task_id).await
+                {
+                    return failed(error, event_log);
                 }
             } else {
                 let mut store = artifact_store.write().await;
@@ -493,6 +499,7 @@ impl TaskPool {
                 Self::spawn_verbose_printer(event_log.clone(), task_id.clone());
             }
             let title = format!("run#{} ({})", run_id + 1, session_id);
+            let coverage_runtime = runtime.clone();
             let outcome = run_task(
                 runtime,
                 &agent,
@@ -508,7 +515,11 @@ impl TaskPool {
             .await;
             // Cancelled subagents leave work undone even though the root returns
             // normally, so only an uncancelled success counts as finished.
-            let status = if outcome.is_ok() && !shutdown.at_least(CONSOLIDATE) {
+            // Rows that failed twice are usually victims of an outage, so the run stays resumable.
+            let status = if outcome.is_ok()
+                && !shutdown.at_least(CONSOLIDATE)
+                && !coverage_runtime.coverage.has_failed()
+            {
                 RunStatus::Completed
             } else {
                 RunStatus::Interrupted
@@ -532,6 +543,8 @@ impl TaskPool {
                     fenced(&run_configuration),
                     fenced(&statistics),
                 );
+                // A resumed run already wrote one; the new report covers the whole run.
+                let _ = store.delete("summary");
                 if let Err(error) = store.write("summary".into(), summary) {
                     tracing::warn!(%error, "Failed to persist final summary artifact");
                 }
@@ -1058,7 +1071,7 @@ Review parser and return a final report.
     }
 
     /// Answers once, after checking that the conversation was rebuilt from a checkpoint.
-    struct ResumedClient;
+    struct ResumedClient(&'static str);
 
     #[async_trait::async_trait]
     impl flawrence_api::ChatClient for ResumedClient {
@@ -1072,7 +1085,7 @@ Review parser and return a final report.
             assert_eq!(request.messages.len(), 3);
             let resumed = request.messages[2].content.first_text().unwrap();
             assert!(resumed.contains("checkpoint_task_root_0"));
-            assert!(resumed.contains("previous work"));
+            assert!(resumed.contains(self.0), "{resumed}");
             Ok(ChatResponse {
                 content: MessageContent::from_text("final report"),
                 model: model.to_string(),
@@ -1129,7 +1142,7 @@ Review parser and return a final report.
             .await
             .with_resume(Some(manifest));
         let runtime = Arc::get_mut(&mut pool.runtime).unwrap();
-        runtime.client = Arc::new(ResumedClient);
+        runtime.client = Arc::new(ResumedClient("previous work"));
         runtime.config.max_total_tokens = None;
         pool.agent = flawrence_agent::AgentConfig::parse(
             "research",
@@ -1155,27 +1168,52 @@ Review parser and return a final report.
     }
 
     #[tokio::test]
-    async fn resume_without_a_root_checkpoint_fails_and_keeps_the_manifest() {
+    async fn resume_without_a_root_checkpoint_restarts_from_the_saved_artifacts() {
         let dir = tempfile::tempdir().unwrap();
+        let earlier = ArtifactStore::new_shared(Some(dir.path().to_path_buf()));
+        let session = {
+            let mut store = earlier.write().await;
+            store
+                .write("threat_model".to_string(), "model".to_string())
+                .unwrap();
+            store.session_id().to_string()
+        };
         let mut manifest = RunManifest::started(
             "research",
             "Review parser",
             dir.path(),
-            "0badcafe",
+            &session,
             "task_root",
         );
         manifest.status = RunStatus::Interrupted;
         manifest.save(dir.path()).unwrap();
 
-        let error = single_run_pool(dir.path())
+        let mut pool = single_run_pool(dir.path())
             .await
-            .with_resume(Some(manifest))
-            .run()
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("saved no checkpoint"), "{error}");
+            .with_resume(Some(manifest));
+        let runtime = Arc::get_mut(&mut pool.runtime).unwrap();
+        runtime.client = Arc::new(ResumedClient("threat_model"));
+        runtime.config.max_total_tokens = None;
+        pool.agent = flawrence_agent::AgentConfig::parse(
+            "research",
+            r#"---
+model: test/model
+description: Resume test
+reasoning_effort: Low
+tools: [artifact]
+tool_configs:
+  artifact:
+    read: [checkpoint_*]
+    write: [checkpoint_*]
+---
+Review parser and return a final report.
+"#,
+        )
+        .unwrap();
+
+        pool.run().await.unwrap();
         let saved = RunManifest::load(dir.path()).unwrap().unwrap();
-        assert_eq!(saved.status, RunStatus::Interrupted);
+        assert_eq!(saved.status, RunStatus::Completed);
     }
 
     #[async_trait::async_trait]

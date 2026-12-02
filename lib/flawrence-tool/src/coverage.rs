@@ -134,6 +134,40 @@ impl Coverage {
         }
     }
 
+    /// Rebuild the ledger of an interrupted run from the artifacts it saved.
+    ///
+    /// Rows come from `attack_surface`, so their ids match the earlier run. Rows the saved
+    /// ledger lists as `done` stay done. Everything else, including rows that had failed, starts
+    /// over as `Pending` with fresh attempts: a process that died or a provider outage is the
+    /// usual reason a row failed, so resuming should try it again.
+    pub fn restore(&self, attack_surface: &str, saved_ledger: &str) -> FreezeReport {
+        let report = self.freeze(attack_surface);
+        let done: Vec<&str> = saved_ledger
+            .lines()
+            .filter_map(|line| {
+                let (id, rest) = line.strip_prefix("| `")?.split_once('`')?;
+                let (_, state) = rest.trim_end().trim_end_matches('|').rsplit_once(" | ")?;
+                (state.trim() == "done").then_some(id)
+            })
+            .collect();
+        for entry in self.lock().iter_mut() {
+            if done.contains(&entry.row.id.as_str()) {
+                entry.state = RowState::Done {
+                    note: "reviewed before the run was resumed".to_string(),
+                };
+            }
+        }
+        report
+    }
+
+    /// Whether any row ended `Failed`.
+    #[must_use]
+    pub fn has_failed(&self) -> bool {
+        self.lock()
+            .iter()
+            .any(|entry| matches!(entry.state, RowState::Failed { .. }))
+    }
+
     /// Whether any row is in the ledger.
     #[must_use]
     pub fn is_active(&self) -> bool {
@@ -637,6 +671,25 @@ mod tests {
             assert_eq!(guard.step(rows), GuardAction::Block);
         }
         assert_eq!(guard.step(0), GuardAction::Release);
+    }
+
+    #[test]
+    fn restore_keeps_done_rows_and_retries_everything_else() {
+        let before = ledger();
+        let ids = before.pending_ids();
+        before.claim(&ids[0]).unwrap();
+        before.finish(&ids[0], Outcome::Done("ok".to_string()));
+        for _ in 0..ATTEMPTS {
+            before.claim(&ids[1]).unwrap();
+            before.finish(&ids[1], Outcome::Failed("outage".to_string()));
+        }
+        assert!(before.has_failed());
+
+        let after = Coverage::new(ATTEMPTS);
+        let report = after.restore(TABLE, &before.render());
+        assert_eq!(report.total, 2);
+        assert_eq!(after.pending_ids(), vec![ids[1].clone()]);
+        assert!(!after.has_failed());
     }
 
     #[test]

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::task::Task;
+use flawrence_tool::artifact_store::SharedArtifactStore;
 
 const MAX_CHECKPOINT_CHARS: usize = 12_000;
 const CHECKPOINT_OUTPUT_TOKENS: u32 = 4096;
@@ -197,6 +198,49 @@ pub(crate) async fn restore(task: &Task) -> Option<String> {
         &snapshot["progress"].to_string(),
         &notice,
     ))
+}
+
+/// Most artifact keys a synthesized checkpoint lists.
+const SYNTHETIC_KEYS_MAX: usize = 200;
+
+/// Write a checkpoint for a root task that died before saving any.
+///
+/// The artifacts the earlier process finished are all there is to resume from, so the record
+/// lists them and tells the agent to continue after the last finished step. [`restore`] then
+/// treats it like any saved checkpoint.
+///
+/// # Errors
+///
+/// Returns an error if the checkpoint cannot be written to the store.
+pub(crate) async fn synthesize(store: &SharedArtifactStore, task_id: &str) -> Result<()> {
+    let mut store = store.write().await;
+    let keys: Vec<String> = store
+        .keys()
+        .into_iter()
+        .filter(|key| !key.starts_with("checkpoint_"))
+        .map(str::to_string)
+        .collect();
+    let listed: Vec<&String> = keys.iter().take(SYNTHETIC_KEYS_MAX).collect();
+    let more = keys.len().saturating_sub(SYNTHETIC_KEYS_MAX);
+    let key = format!("checkpoint_{}_0", task_id.replace('-', "_"));
+    let history_key = format!("{key}_history");
+    let snapshot = json!({"task_id":task_id, "progress":{
+        "completed":["Steps whose artifacts exist were finished by the earlier process."],
+        "facts":[], "rejected":[], "pending":[], "artifacts":listed,
+        "next_action":format!(
+            "The process stopped before this agent saved a checkpoint. Do not repeat a step whose \
+             artifact exists. Rows of the attack surface keep their state in 'coverage_ledger'; \
+             review the rows still pending, then continue with the remaining steps. \
+             {more} more artifact keys exist; list artifacts to see them."
+        )},
+        "todos":"none", "children":{}, "history_artifact":history_key});
+    store
+        .write_with_extension(history_key, "[]".to_string(), "json")
+        .map_err(anyhow::Error::msg)?;
+    store
+        .write_with_extension(key, snapshot.to_string(), "json")
+        .map_err(anyhow::Error::msg)?;
+    Ok(())
 }
 
 /// Save first, then replace only the working messages. All other task state survives.

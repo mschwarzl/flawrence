@@ -72,9 +72,14 @@ It reads `run.json` in the artifacts directory, which the runner writes when a r
 The runner loads the files the earlier run wrote and restarts the root agent from its latest complete checkpoint.
 Subagents are not restored.
 The root agent spawns again the ones that were still running, and keeps the findings that were already saved.
-A run that stopped before the root agent saved its first checkpoint cannot be resumed.
-Run it again without `--resume`.
+If the root agent saved no checkpoint, the runner writes one for it from the artifacts the earlier run finished.
+The root agent is told not to repeat a step whose artifact exists.
 
-A run counts as finished when the root agent returned and no subagent was cancelled by Ctrl+C.
+The attack surface coverage ledger is restored too.
+The runner rebuilds it from the `attack_surface` artifact and keeps the rows that were done.
+Rows that were in progress or had failed start again with fresh attempts, because a crash or a provider outage is the usual reason.
+A run that ends with failed rows counts as stopped, so `--resume` retries them.
+
+A run counts as finished when the root agent returned, no subagent was cancelled by Ctrl+C or by a spent budget, and no attack surface row failed.
 Pressing Ctrl+C twice cancels subagents, so that run stays resumable.
 Token and cost counters start again from zero, so budget limits apply to the resumed part only.
