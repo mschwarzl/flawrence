@@ -36,10 +36,15 @@ The runner also loads `.env` from the working directory unless you pass `--no-do
 | `FLAWRENCE_MAX_PARALLEL_AGENTS` | Direct subagents that run at the same time across all runs. Default 40. Deeper agents do not count. |
 | `FLAWRENCE_MAX_ROW_ATTEMPTS` | Reviews an attack surface row gets before it is recorded as failed. Default 2. |
 | `FLAWRENCE_COVERAGE_BLOCK_LIMIT` | Times the root agent may try to finish with rows left and no progress before the runner reviews the remaining rows itself. Default 3. |
+| `FLAWRENCE_BUDGET_CONSOLIDATION_CALLS` | Responses the root agent may still make after `MAX_COST_USD` or `MAX_TOTAL_TOKENS` is spent, to submit findings and write the summary. Default 20. The cap can be exceeded by these calls. Set 0 to stop the run at the cap. |
 | `FLAWRENCE_AGENT_MEMORY_MB` | Memory watchdog per direct subagent tree, in MiB. Off by default. See [agent-memory.md](agent-memory.md). |
 
 The cost and token limits are checked after each response.
 Requests that are already running can push a run slightly past the limit.
+
+When a limit is reached, the runner cancels the running subagents, starts no new ones and lets the root agent consolidate, as a second Ctrl+C does.
+The root gets at most `FLAWRENCE_BUDGET_CONSOLIDATION_CALLS` more responses.
+If it needs more, the run fails.
 
 ## Prices
 

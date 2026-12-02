@@ -307,6 +307,8 @@ pub struct TaskLoop {
     todo_block_count: u32,
     /// Decides how the root responds when it tries to finish with attack-surface rows left.
     coverage_guard: CoverageGuard,
+    /// Responses this agent has made after the budget ran out.
+    over_budget_calls: u32,
 }
 
 /// Max consecutive todo exit-guard blocks before the guard releases the agent.
@@ -330,6 +332,7 @@ impl TaskLoop {
             task,
             todo_block_count: 0,
             coverage_guard: CoverageGuard::new(coverage_block_limit),
+            over_budget_calls: 0,
         }
     }
 
@@ -658,11 +661,12 @@ impl TaskLoop {
     ///
     /// Checked against *global* usage so the ceiling bounds the entire runner
     /// invocation — every agent and subagent — rather than a single loop.
-    /// Returning an error here unwinds the whole task tree. The check runs
-    /// immediately before each paid call, after any schedule wait.
+    /// The check runs immediately before each paid call, after any schedule wait.
     /// A completed request, plus concurrently in-flight requests, can cross a
     /// threshold because providers do not expose an exact preflight cost.
-    fn check_budget(&self, model: &str) -> Result<()> {
+    ///
+    /// Spending the budget does not discard the run: see [`Self::stop_for_budget`].
+    fn check_budget(&mut self, model: &str) -> Result<()> {
         let (total_tokens, total_cost) = {
             let usage = self.runtime.global_usage.lock().unwrap();
             (usage.total_u64(), usage.total_cost())
@@ -670,11 +674,9 @@ impl TaskLoop {
         if let Some(max_tokens) = self.runtime.config.max_total_tokens
             && total_tokens >= max_tokens
         {
-            return Err(BudgetError(format!(
-                "Token budget exhausted: {total_tokens} tokens used \
-                 (>= MAX_TOTAL_TOKENS = {max_tokens}); halting run"
-            ))
-            .into());
+            return self.stop_for_budget(format!(
+                "Token budget exhausted: {total_tokens} tokens used (>= MAX_TOTAL_TOKENS = {max_tokens})"
+            ));
         }
         if let Some(max_cost) = self.runtime.config.max_cost_usd {
             if flawrence_chat::model_pricing(model).is_none() {
@@ -686,12 +688,37 @@ impl TaskLoop {
                 .into());
             }
             if total_cost >= max_cost {
-                return Err(BudgetError(format!(
-                    "Cost budget exhausted: ${total_cost:.2} spent \
-                     (>= MAX_COST_USD = ${max_cost:.2}); halting run"
-                ))
-                .into());
+                return self.stop_for_budget(format!(
+                    "Cost budget exhausted: ${total_cost:.2} spent (>= MAX_COST_USD = ${max_cost:.2})"
+                ));
             }
+        }
+        Ok(())
+    }
+
+    /// React to a spent budget by consolidating instead of discarding the run.
+    ///
+    /// The first agent to notice raises the shutdown level to consolidate, the same state a
+    /// second Ctrl-C produces: in-flight subagents are cancelled and no new ones start. The root
+    /// may then make `FLAWRENCE_BUDGET_CONSOLIDATION_CALLS` more responses to submit what was
+    /// found and write its summary, so the cap can be exceeded by those calls. Every other agent,
+    /// and the root once those calls are used up, ends with a [`BudgetError`], which fails the
+    /// run. A limit of zero keeps that hard stop for the root as well.
+    fn stop_for_budget(&mut self, reason: String) -> Result<()> {
+        let limit = self.runtime.config.budget_consolidation_calls;
+        let is_root = self.task.parent_task_id.is_none();
+        if limit == 0 {
+            return Err(BudgetError(format!("{reason}; halting run")).into());
+        }
+        self.runtime
+            .shutdown
+            .raise_to(flawrence_tool::shutdown::CONSOLIDATE);
+        if !is_root || self.over_budget_calls >= limit {
+            return Err(BudgetError(format!("{reason}; halting run")).into());
+        }
+        self.over_budget_calls += 1;
+        if self.over_budget_calls == 1 {
+            tracing::warn!("{reason}; consolidating with at most {limit} more responses");
         }
         Ok(())
     }

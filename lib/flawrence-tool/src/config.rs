@@ -11,6 +11,9 @@ pub const DEFAULT_MAX_ROW_ATTEMPTS: u32 = 2;
 /// No-progress exit attempts before the harness reviews the remaining rows, when
 /// `FLAWRENCE_COVERAGE_BLOCK_LIMIT` is absent.
 pub const DEFAULT_COVERAGE_BLOCK_LIMIT: u32 = 3;
+/// Model responses the root may make after the budget is spent, when
+/// `FLAWRENCE_BUDGET_CONSOLIDATION_CALLS` is absent.
+pub const DEFAULT_BUDGET_CONSOLIDATION_CALLS: u32 = 20;
 /// Completion token limit when `MAX_TOKENS` is absent.
 pub const DEFAULT_MAX_TOKENS: u32 = 65_536;
 /// Whether builds are prewarmed when `FLAWRENCE_PREWARM_BUILD` is absent.
@@ -51,6 +54,9 @@ pub struct Config {
     pub max_row_attempts: u32,
     /// Exit attempts without progress before the harness reviews the remaining rows itself.
     pub coverage_block_limit: u32,
+    /// Responses the root may still make once the budget is spent, to consolidate. Zero stops
+    /// the run immediately.
+    pub budget_consolidation_calls: u32,
     /// Optional sampled RSS threshold in MiB per direct subagent tree, shared by descendants.
     pub agent_memory_mb: Option<u64>,
     pub max_tokens: u32,
@@ -131,6 +137,13 @@ impl Config {
             env::var("FLAWRENCE_COVERAGE_BLOCK_LIMIT").ok().as_deref(),
             DEFAULT_COVERAGE_BLOCK_LIMIT,
         )?;
+        let budget_consolidation_calls = parse_u32(
+            "FLAWRENCE_BUDGET_CONSOLIDATION_CALLS",
+            env::var("FLAWRENCE_BUDGET_CONSOLIDATION_CALLS")
+                .ok()
+                .as_deref(),
+            DEFAULT_BUDGET_CONSOLIDATION_CALLS,
+        )?;
         let max_tokens = env::var("MAX_TOKENS")
             .unwrap_or_else(|_| DEFAULT_MAX_TOKENS.to_string())
             .parse()
@@ -199,6 +212,7 @@ impl Config {
             max_parallel_agents,
             max_row_attempts,
             coverage_block_limit,
+            budget_consolidation_calls,
             agent_memory_mb,
             max_tokens,
             max_context_tokens,
@@ -278,6 +292,10 @@ impl Config {
         push(
             "FLAWRENCE_COVERAGE_BLOCK_LIMIT",
             self.coverage_block_limit.to_string(),
+        );
+        push(
+            "FLAWRENCE_BUDGET_CONSOLIDATION_CALLS",
+            self.budget_consolidation_calls.to_string(),
         );
         push("MAX_TOKENS", self.max_tokens.to_string());
         push(
@@ -543,14 +561,19 @@ fn parse_parallel_agent_limit(raw: Option<&str>) -> Result<usize> {
     Ok(limit)
 }
 
-/// Parse a positive integer setting, using `default` when it is absent.
-fn parse_positive_u32(name: &str, raw: Option<&str>, default: u32) -> Result<u32> {
-    let value = raw
+/// Parse a non-negative integer setting, using `default` when it is absent.
+fn parse_u32(name: &str, raw: Option<&str>, default: u32) -> Result<u32> {
+    Ok(raw
         .map(str::trim)
         .map(str::parse)
         .transpose()
-        .with_context(|| format!("{name} must be a positive integer"))?
-        .unwrap_or(default);
+        .with_context(|| format!("{name} must be a non-negative integer"))?
+        .unwrap_or(default))
+}
+
+/// Parse a positive integer setting, using `default` when it is absent.
+fn parse_positive_u32(name: &str, raw: Option<&str>, default: u32) -> Result<u32> {
+    let value = parse_u32(name, raw, default)?;
     anyhow::ensure!(value >= 1, "{name} must be a positive integer");
     Ok(value)
 }
@@ -720,6 +743,7 @@ mod tests {
             max_parallel_agents: 40,
             max_row_attempts: DEFAULT_MAX_ROW_ATTEMPTS,
             coverage_block_limit: DEFAULT_COVERAGE_BLOCK_LIMIT,
+            budget_consolidation_calls: DEFAULT_BUDGET_CONSOLIDATION_CALLS,
             agent_memory_mb: None,
             max_tokens: 65536,
             max_total_tokens: None,
@@ -768,6 +792,15 @@ mod tests {
         assert_eq!(parse_positive_u32("X", Some(" 5 "), 2).unwrap(), 5);
         for raw in ["0", "-1", "bad", ""] {
             assert!(parse_positive_u32("X", Some(raw), 2).is_err());
+        }
+    }
+
+    #[test]
+    fn consolidation_calls_accept_zero_and_reject_garbage() {
+        assert_eq!(parse_u32("X", None, 20).unwrap(), 20);
+        assert_eq!(parse_u32("X", Some("0"), 20).unwrap(), 0);
+        for raw in ["-1", "bad", ""] {
+            assert!(parse_u32("X", Some(raw), 20).is_err());
         }
     }
 
