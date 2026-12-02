@@ -83,6 +83,17 @@ impl ShutdownSignal {
         }
     }
 
+    /// Raise the level to at least `target` in one step and wake every awaiter.
+    /// Does nothing if the level is already there. Returns the new level.
+    pub fn raise_to(&self, target: u8) -> u8 {
+        let target = target.min(ABORT);
+        let previous = self.level.fetch_max(target, Ordering::AcqRel);
+        if previous < target {
+            self.changed.notify_waiters();
+        }
+        previous.max(target)
+    }
+
     /// Resolve once the level is at least `target`, immediately if it already
     /// is.
     pub async fn reached(&self, target: u8) {
@@ -108,6 +119,15 @@ impl ShutdownSignal {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn raise_to_jumps_once_and_never_lowers_the_level() {
+        let signal = ShutdownSignal::new();
+        assert_eq!(signal.raise_to(CONSOLIDATE), CONSOLIDATE);
+        assert_eq!(signal.raise_to(DRAINING), CONSOLIDATE);
+        signal.escalate();
+        assert_eq!(signal.raise_to(CONSOLIDATE), ABORT);
+    }
 
     #[test]
     fn escalates_one_step_at_a_time_and_saturates() {

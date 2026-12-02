@@ -8,6 +8,7 @@ use std::io::Write;
 use std::sync::Arc;
 use tracing::info;
 
+use flawrence_tool::coverage::{self, CoverageGuard, GuardAction};
 use flawrence_tool::event_log::{TaskEvent, ToolCallSummary};
 use flawrence_tool::runtime::RuntimeContext;
 use flawrence_tool::{TaskSpawner, ToolContext, registry};
@@ -304,6 +305,10 @@ pub struct TaskLoop {
     /// its todos (e.g. a tooling quirk) still returns a result to its parent
     /// instead of looping until `MAX_ITERATIONS` and hard-failing.
     todo_block_count: u32,
+    /// Decides how the root responds when it tries to finish with attack-surface rows left.
+    coverage_guard: CoverageGuard,
+    /// Responses this agent has made after the budget ran out.
+    over_budget_calls: u32,
 }
 
 /// Max consecutive todo exit-guard blocks before the guard releases the agent.
@@ -321,10 +326,13 @@ impl TaskLoop {
             &task.config,
             task.title.as_deref(),
         );
+        let coverage_block_limit = runtime.config.coverage_block_limit;
         Self {
             runtime,
             task,
             todo_block_count: 0,
+            coverage_guard: CoverageGuard::new(coverage_block_limit),
+            over_budget_calls: 0,
         }
     }
 
@@ -653,11 +661,12 @@ impl TaskLoop {
     ///
     /// Checked against *global* usage so the ceiling bounds the entire runner
     /// invocation — every agent and subagent — rather than a single loop.
-    /// Returning an error here unwinds the whole task tree. The check runs
-    /// immediately before each paid call, after any schedule wait.
+    /// The check runs immediately before each paid call, after any schedule wait.
     /// A completed request, plus concurrently in-flight requests, can cross a
     /// threshold because providers do not expose an exact preflight cost.
-    fn check_budget(&self, model: &str) -> Result<()> {
+    ///
+    /// Spending the budget does not discard the run: see [`Self::stop_for_budget`].
+    fn check_budget(&mut self, model: &str) -> Result<()> {
         let (total_tokens, total_cost) = {
             let usage = self.runtime.global_usage.lock().unwrap();
             (usage.total_u64(), usage.total_cost())
@@ -665,11 +674,9 @@ impl TaskLoop {
         if let Some(max_tokens) = self.runtime.config.max_total_tokens
             && total_tokens >= max_tokens
         {
-            return Err(BudgetError(format!(
-                "Token budget exhausted: {total_tokens} tokens used \
-                 (>= MAX_TOTAL_TOKENS = {max_tokens}); halting run"
-            ))
-            .into());
+            return self.stop_for_budget(format!(
+                "Token budget exhausted: {total_tokens} tokens used (>= MAX_TOTAL_TOKENS = {max_tokens})"
+            ));
         }
         if let Some(max_cost) = self.runtime.config.max_cost_usd {
             if flawrence_chat::model_pricing(model).is_none() {
@@ -681,12 +688,37 @@ impl TaskLoop {
                 .into());
             }
             if total_cost >= max_cost {
-                return Err(BudgetError(format!(
-                    "Cost budget exhausted: ${total_cost:.2} spent \
-                     (>= MAX_COST_USD = ${max_cost:.2}); halting run"
-                ))
-                .into());
+                return self.stop_for_budget(format!(
+                    "Cost budget exhausted: ${total_cost:.2} spent (>= MAX_COST_USD = ${max_cost:.2})"
+                ));
             }
+        }
+        Ok(())
+    }
+
+    /// React to a spent budget by consolidating instead of discarding the run.
+    ///
+    /// The first agent to notice raises the shutdown level to consolidate, the same state a
+    /// second Ctrl-C produces: in-flight subagents are cancelled and no new ones start. The root
+    /// may then make `FLAWRENCE_BUDGET_CONSOLIDATION_CALLS` more responses to submit what was
+    /// found and write its summary, so the cap can be exceeded by those calls. Every other agent,
+    /// and the root once those calls are used up, ends with a [`BudgetError`], which fails the
+    /// run. A limit of zero keeps that hard stop for the root as well.
+    fn stop_for_budget(&mut self, reason: String) -> Result<()> {
+        let limit = self.runtime.config.budget_consolidation_calls;
+        let is_root = self.task.parent_task_id.is_none();
+        if limit == 0 {
+            return Err(BudgetError(format!("{reason}; halting run")).into());
+        }
+        self.runtime
+            .shutdown
+            .raise_to(flawrence_tool::shutdown::CONSOLIDATE);
+        if !is_root || self.over_budget_calls >= limit {
+            return Err(BudgetError(format!("{reason}; halting run")).into());
+        }
+        self.over_budget_calls += 1;
+        if self.over_budget_calls == 1 {
+            tracing::warn!("{reason}; consolidating with at most {limit} more responses");
         }
         Ok(())
     }
@@ -914,6 +946,55 @@ impl TaskLoop {
         self.task
             .messages
             .push(ChatMessage::tool(MessageContent::from_parts(parts)));
+    }
+
+    /// Hold the root back until every attack-surface row is `Done` or `Failed`.
+    ///
+    /// Returns true when the root may finish. When the model keeps trying to stop without
+    /// reviewing rows, the harness reviews the remaining ones itself and returns false so the
+    /// model sees the results. A shutdown releases the guard, since no new agents can start.
+    async fn check_coverage_complete(&mut self) -> bool {
+        let coverage = &self.runtime.coverage;
+        if !coverage.is_active()
+            || self
+                .runtime
+                .shutdown
+                .at_least(flawrence_tool::shutdown::CONSOLIDATE)
+        {
+            return true;
+        }
+        match self.coverage_guard.step(coverage.unfinished()) {
+            GuardAction::Release => true,
+            GuardAction::Block => {
+                info!("Exit blocked: attack-surface rows remain");
+                self.task
+                    .messages
+                    .push(ChatMessage::user(coverage::blocked_message(coverage)));
+                false
+            }
+            GuardAction::Drain => {
+                info!("Reviewing the remaining attack-surface rows from the harness");
+                let ctx = ToolContext::new(
+                    self.runtime.clone(),
+                    self.task.config.clone(),
+                    self.task.hierarchy(),
+                    self.task.todo_list.clone(),
+                    self.task.artifact_store.clone(),
+                    self.task.event_log.clone(),
+                    self.task.run_usage.clone(),
+                    self.task.task_id.clone(),
+                    make_task_spawner(),
+                );
+                let usage = coverage::drain(&ctx).await;
+                self.task.usage.lock().unwrap().merge(&usage);
+                self.task.messages.push(ChatMessage::user(
+                    "The harness reviewed the remaining attack-surface rows itself because they \
+                     were not being launched. Their findings are in the artifacts. Continue with \
+                     the steps after the research fan-out.",
+                ));
+                false
+            }
+        }
     }
 
     /// Check if all todos are complete. If not, push a nudge message and return false.
@@ -1562,16 +1643,24 @@ impl TaskLoop {
                     continue;
                 }
 
+                if is_root && !self.check_coverage_complete().await {
+                    continue;
+                }
                 // Exit guard: check todos before allowing completion
                 if !self.check_todos_complete().await {
                     continue;
                 }
-                let content = response
+                let mut content = response
                     .content
                     .first_text()
-                    .expect("retry loop guarantees content");
+                    .expect("retry loop guarantees content")
+                    .to_string();
+                if is_root && let Some(summary) = self.runtime.coverage.summary() {
+                    content.push_str("\n\n");
+                    content.push_str(&summary);
+                }
                 return Ok(TaskOutput {
-                    response: content.to_string(),
+                    response: content,
                     usage: self.task.output_usage(),
                     attributed_usage: self.task.attributed_usage(),
                     elapsed_secs: start_time.elapsed().as_secs_f64(),

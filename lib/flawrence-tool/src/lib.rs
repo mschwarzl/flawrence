@@ -23,6 +23,7 @@ pub mod verifier_lanes;
 pub mod artifact_store;
 pub mod command;
 pub mod config;
+pub mod coverage;
 pub mod event_log;
 pub mod memory;
 pub mod prewarm;
