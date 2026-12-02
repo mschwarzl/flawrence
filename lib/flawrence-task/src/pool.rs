@@ -9,10 +9,13 @@ use flawrence_agent::AgentConfig;
 use flawrence_chat::UsageByModel;
 use flawrence_tool::artifact_store::{ArtifactStore, SharedArtifactStore};
 use flawrence_tool::event_log::{EventLog, SharedEventLog};
+use flawrence_tool::run_manifest::{RunManifest, RunStatus};
 use flawrence_tool::runtime::RuntimeContext;
+use flawrence_tool::shutdown::CONSOLIDATE;
 
 use super::r#loop::BudgetError;
 use super::run_task;
+use crate::checkpoint;
 use crate::ui::JobRegistry;
 
 /// Result from a single spawned run, including artifact metadata.
@@ -34,6 +37,20 @@ struct RunReport<'a> {
     /// Where finding artifacts land, so a failed run can be salvaged from disk.
     artifacts_dir: Option<&'a std::path::Path>,
     run_configuration: &'a str,
+}
+
+/// Persist the run's status. A manifest that cannot be written costs only the
+/// ability to resume, so it never stops the run.
+fn record_status(
+    artifacts_dir: Option<&std::path::Path>,
+    manifest: &mut RunManifest,
+    status: RunStatus,
+) {
+    manifest.status = status;
+    let Some(dir) = artifacts_dir else { return };
+    if let Err(error) = manifest.save(dir) {
+        tracing::warn!(%error, "Failed to record run status; this run cannot be resumed");
+    }
 }
 
 /// Render an optional path, falling back to a marker when unset.
@@ -74,6 +91,8 @@ pub struct TaskPool {
     /// Input artifacts pre-loaded into each run's artifact store.
     /// Each tuple is (key, content, extension).
     input_artifacts: Vec<(String, String, String)>,
+    /// The interrupted run to continue, when `--resume` found one.
+    resume: Option<RunManifest>,
 }
 
 impl TaskPool {
@@ -121,9 +140,20 @@ impl TaskPool {
             run_configuration: String::new(),
             job_registry: None,
             input_artifacts,
+            resume: None,
         };
         pool.run_configuration = pool.format_run_configuration();
         pool
+    }
+
+    /// Continue an interrupted run instead of starting a new one.
+    ///
+    /// The run reuses the manifest's artifact session and root task id, so its
+    /// checkpoints and findings are found again. Only valid for a single run.
+    #[must_use]
+    pub fn with_resume(mut self, manifest: Option<RunManifest>) -> Self {
+        self.resume = manifest;
+        self
     }
 
     pub fn with_job_registry(mut self, registry: Option<Arc<JobRegistry>>) -> Self {
@@ -365,6 +395,7 @@ impl TaskPool {
         info!(run = run_id + 1, "Starting run");
 
         let input_artifacts = self.input_artifacts.clone();
+        let resume = self.resume.clone();
 
         join_set.spawn(async move {
             let event_log = EventLog::new();
@@ -380,25 +411,55 @@ impl TaskPool {
                     tracing::warn!(%error, "Failed to create transcript");
                 }
             }
-            let artifact_store = ArtifactStore::new_shared(artifacts_dir);
+            let failed = |error: anyhow::Error, event_log: SharedEventLog| RunResult {
+                run_id,
+                outcome: Err(error),
+                session_id: "error".to_string(),
+                artifact_count: 0,
+                event_log,
+            };
+            let artifact_store = match (&resume, &artifacts_dir) {
+                (Some(manifest), Some(dir)) => {
+                    match ArtifactStore::resume_shared(dir.clone(), &manifest.session_id) {
+                        Ok(store) => store,
+                        Err(error) => return failed(anyhow::Error::msg(error), event_log),
+                    }
+                }
+                _ => ArtifactStore::new_shared(artifacts_dir.clone()),
+            };
             artifact_store.write().await.seed_shared_claims();
-            {
+            if let Some(manifest) = &resume {
+                let (attack_surface, saved_ledger, has_checkpoint) = {
+                    let store = artifact_store.read().await;
+                    let prefix = format!("checkpoint_{}_", manifest.task_id.replace('-', "_"));
+                    (
+                        store.read("attack_surface").map(str::to_string).ok(),
+                        store.read("coverage_ledger").map(str::to_string).ok(),
+                        store.keys().iter().any(|key| key.starts_with(&prefix)),
+                    )
+                };
+                if let Some(attack_surface) = attack_surface {
+                    let report = runtime
+                        .coverage
+                        .restore(&attack_surface, &saved_ledger.unwrap_or_default());
+                    info!(rows = report.total, "Restored the coverage ledger");
+                }
+                if !has_checkpoint
+                    && let Err(error) =
+                        checkpoint::synthesize(&artifact_store, &manifest.task_id).await
+                {
+                    return failed(error, event_log);
+                }
+            } else {
                 let mut store = artifact_store.write().await;
                 for (key, content, extension) in &input_artifacts {
                     if let Err(e) =
                         store.write_with_extension(key.clone(), content.clone(), extension)
                     {
-                        return RunResult {
-                            run_id,
-                            outcome: Err(anyhow::anyhow!(
-                                "Failed to load input artifact '{}': {}",
-                                key,
-                                e
-                            )),
-                            session_id: "error".to_string(),
-                            artifact_count: 0,
+                        return failed(
+                            anyhow::anyhow!("Failed to load input artifact '{}': {}", key, e),
                             event_log,
-                        };
+                        );
                     }
                 }
             }
@@ -407,7 +468,20 @@ impl TaskPool {
                 let store = artifact_store.read().await;
                 store.session_id().to_string()
             };
-            let task_id = crate::new_task_id();
+            let task_id = resume
+                .as_ref()
+                .map_or_else(crate::new_task_id, |manifest| manifest.task_id.clone());
+            let mut manifest = resume.unwrap_or_else(|| {
+                RunManifest::started(
+                    &agent_name,
+                    &query,
+                    &runtime.base_directory,
+                    &session_id,
+                    &task_id,
+                )
+            });
+            record_status(artifacts_dir.as_deref(), &mut manifest, RunStatus::Running);
+            let shutdown = runtime.shutdown.clone();
             if let Some(ref registry) = job_registry {
                 registry
                     .insert(
@@ -425,6 +499,7 @@ impl TaskPool {
                 Self::spawn_verbose_printer(event_log.clone(), task_id.clone());
             }
             let title = format!("run#{} ({})", run_id + 1, session_id);
+            let coverage_runtime = runtime.clone();
             let outcome = run_task(
                 runtime,
                 &agent,
@@ -438,6 +513,18 @@ impl TaskPool {
                 None,
             )
             .await;
+            // Cancelled subagents leave work undone even though the root returns
+            // normally, so only an uncancelled success counts as finished.
+            // Rows that failed twice are usually victims of an outage, so the run stays resumable.
+            let status = if outcome.is_ok()
+                && !shutdown.at_least(CONSOLIDATE)
+                && !coverage_runtime.coverage.has_failed()
+            {
+                RunStatus::Completed
+            } else {
+                RunStatus::Interrupted
+            };
+            record_status(artifacts_dir.as_deref(), &mut manifest, status);
             if let Some(ref registry) = job_registry {
                 registry.finalize(&task_id, &outcome).await;
             }
@@ -456,6 +543,8 @@ impl TaskPool {
                     fenced(&run_configuration),
                     fenced(&statistics),
                 );
+                // A resumed run already wrote one; the new report covers the whole run.
+                let _ = store.delete("summary");
                 if let Err(error) = store.write("summary".into(), summary) {
                     tracing::warn!(%error, "Failed to persist final summary artifact");
                 }
@@ -979,6 +1068,152 @@ Review parser and return a final report.
                 usize::from(child_mode)
             );
         }
+    }
+
+    /// Answers once, after checking that the conversation was rebuilt from a checkpoint.
+    struct ResumedClient(&'static str);
+
+    #[async_trait::async_trait]
+    impl flawrence_api::ChatClient for ResumedClient {
+        async fn chat_completion(
+            &self,
+            model: &str,
+            request: ChatRequest,
+            _options: Option<&ChatOptions>,
+        ) -> anyhow::Result<ChatResponse> {
+            use flawrence_chat::{MessageContent, Usage};
+            assert_eq!(request.messages.len(), 3);
+            let resumed = request.messages[2].content.first_text().unwrap();
+            assert!(resumed.contains("checkpoint_task_root_0"));
+            assert!(resumed.contains(self.0), "{resumed}");
+            Ok(ChatResponse {
+                content: MessageContent::from_text("final report"),
+                model: model.to_string(),
+                reasoning_content: None,
+                reasoning_signature: None,
+                truncated: false,
+                usage: Usage {
+                    prompt_tokens: Some(1000),
+                    completion_tokens: Some(10),
+                    cache_details: None,
+                },
+            })
+        }
+    }
+
+    async fn single_run_pool(artifacts: &std::path::Path) -> TaskPool {
+        let mut pool = test_pool("Review parser").await;
+        pool.concurrency = 1;
+        pool.max_runs = Some(1);
+        pool.artifacts_dir = Some(artifacts.to_path_buf());
+        pool
+    }
+
+    #[tokio::test]
+    async fn resumed_run_restarts_from_its_checkpoint_and_is_recorded_as_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let earlier = ArtifactStore::new_shared(Some(dir.path().to_path_buf()));
+        let session = {
+            let mut store = earlier.write().await;
+            let snapshot = serde_json::json!({"task_id":"task_root", "progress":{
+                "completed":["previous work"], "facts":[], "rejected":[], "pending":[],
+                "artifacts":[], "next_action":"Return the final report"},
+                "todos":"none", "children":{}, "history_artifact":"checkpoint_task_root_0_history"});
+            for (key, content) in [
+                ("checkpoint_task_root_0", snapshot.to_string()),
+                ("checkpoint_task_root_0_history", "[]".to_string()),
+            ] {
+                store
+                    .write_with_extension(key.to_string(), content, "json")
+                    .unwrap();
+            }
+            store.session_id().to_string()
+        };
+        let manifest = RunManifest::started(
+            "research",
+            "Review parser",
+            dir.path(),
+            &session,
+            "task_root",
+        );
+        manifest.save(dir.path()).unwrap();
+
+        let mut pool = single_run_pool(dir.path())
+            .await
+            .with_resume(Some(manifest));
+        let runtime = Arc::get_mut(&mut pool.runtime).unwrap();
+        runtime.client = Arc::new(ResumedClient("previous work"));
+        runtime.config.max_total_tokens = None;
+        pool.agent = flawrence_agent::AgentConfig::parse(
+            "research",
+            r#"---
+model: test/model
+description: Resume test
+reasoning_effort: Low
+tools: [artifact]
+tool_configs:
+  artifact:
+    read: [checkpoint_*]
+    write: [checkpoint_*]
+---
+Review parser and return a final report.
+"#,
+        )
+        .unwrap();
+
+        pool.run().await.unwrap();
+        let saved = RunManifest::load(dir.path()).unwrap().unwrap();
+        assert_eq!(saved.status, RunStatus::Completed);
+        assert_eq!(saved.session_id, session);
+    }
+
+    #[tokio::test]
+    async fn resume_without_a_root_checkpoint_restarts_from_the_saved_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let earlier = ArtifactStore::new_shared(Some(dir.path().to_path_buf()));
+        let session = {
+            let mut store = earlier.write().await;
+            store
+                .write("threat_model".to_string(), "model".to_string())
+                .unwrap();
+            store.session_id().to_string()
+        };
+        let mut manifest = RunManifest::started(
+            "research",
+            "Review parser",
+            dir.path(),
+            &session,
+            "task_root",
+        );
+        manifest.status = RunStatus::Interrupted;
+        manifest.save(dir.path()).unwrap();
+
+        let mut pool = single_run_pool(dir.path())
+            .await
+            .with_resume(Some(manifest));
+        let runtime = Arc::get_mut(&mut pool.runtime).unwrap();
+        runtime.client = Arc::new(ResumedClient("threat_model"));
+        runtime.config.max_total_tokens = None;
+        pool.agent = flawrence_agent::AgentConfig::parse(
+            "research",
+            r#"---
+model: test/model
+description: Resume test
+reasoning_effort: Low
+tools: [artifact]
+tool_configs:
+  artifact:
+    read: [checkpoint_*]
+    write: [checkpoint_*]
+---
+Review parser and return a final report.
+"#,
+        )
+        .unwrap();
+
+        pool.run().await.unwrap();
+        let saved = RunManifest::load(dir.path()).unwrap().unwrap();
+        assert_eq!(saved.status, RunStatus::Completed);
     }
 
     #[async_trait::async_trait]

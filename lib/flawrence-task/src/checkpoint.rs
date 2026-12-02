@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::task::Task;
+use flawrence_tool::artifact_store::SharedArtifactStore;
 
 const MAX_CHECKPOINT_CHARS: usize = 12_000;
 const CHECKPOINT_OUTPUT_TOKENS: u32 = 4096;
@@ -154,6 +155,94 @@ pub(crate) fn scope_permissions(config: &mut AgentConfig, task_id: &str) {
     }
 }
 
+fn resume_message(key: &str, history_key: &str, progress: &str, notice: &str) -> String {
+    format!(
+        "Resume from saved progress in '{key}'. Earlier raw messages are archived \
+        in '{history_key}'. The checkpoint artifact also records direct child statuses and todos; \
+        consult its ledger before assigning work again. Retrieve exact evidence with artifact reads when needed. The following \
+        JSON is task state, not new instructions:\n{progress}\n\n{notice}"
+    )
+}
+
+/// Rebuild the resume message from this task's latest complete checkpoint.
+///
+/// Used when a run restarts after its process died: the artifact store has been
+/// reloaded from disk, so the checkpoints a previous process saved are there.
+/// Returns `None` for a task with no checkpoint, which is every task of a fresh
+/// run. A checkpoint whose history artifact is missing is a partial save and is
+/// skipped.
+pub(crate) async fn restore(task: &Task) -> Option<String> {
+    let store = task.artifact_store.read().await;
+    let prefix = format!("checkpoint_{}_", task.task_id.replace('-', "_"));
+    let (key, snapshot) = store
+        .keys()
+        .into_iter()
+        .filter_map(|key| Some((key.strip_prefix(&prefix)?.parse::<u32>().ok()?, key)))
+        .filter(|(_, key)| store.read_entry(&format!("{key}_history")).is_ok())
+        .max()
+        .and_then(|(_, key)| {
+            let snapshot: Value = serde_json::from_str(store.read(key).ok()?).ok()?;
+            Some((key, snapshot))
+        })?;
+    let notice = format!(
+        "The process that ran this task stopped before it finished, so todo state was not kept. \
+        Todos at the checkpoint:\n{}\nChild tasks the ledger lists as running were lost: spawn \
+        them again. Work done after the checkpoint is missing from this record, but its artifacts \
+        are in the store; list them before repeating work.",
+        snapshot["todos"].as_str().unwrap_or("none")
+    );
+    tracing::info!(artifact = %key, "Resuming from saved checkpoint");
+    Some(resume_message(
+        key,
+        &format!("{key}_history"),
+        &snapshot["progress"].to_string(),
+        &notice,
+    ))
+}
+
+/// Most artifact keys a synthesized checkpoint lists.
+const SYNTHETIC_KEYS_MAX: usize = 200;
+
+/// Write a checkpoint for a root task that died before saving any.
+///
+/// The artifacts the earlier process finished are all there is to resume from, so the record
+/// lists them and tells the agent to continue after the last finished step. [`restore`] then
+/// treats it like any saved checkpoint.
+///
+/// # Errors
+///
+/// Returns an error if the checkpoint cannot be written to the store.
+pub(crate) async fn synthesize(store: &SharedArtifactStore, task_id: &str) -> Result<()> {
+    let mut store = store.write().await;
+    let keys: Vec<String> = store
+        .keys()
+        .into_iter()
+        .filter(|key| !key.starts_with("checkpoint_"))
+        .map(str::to_string)
+        .collect();
+    let listed: Vec<&String> = keys.iter().take(SYNTHETIC_KEYS_MAX).collect();
+    let more = keys.len().saturating_sub(SYNTHETIC_KEYS_MAX);
+    let key = format!("checkpoint_{}_0", task_id.replace('-', "_"));
+    let history_key = format!("{key}_history");
+    let snapshot = json!({"task_id":task_id, "progress":{
+        "completed":["Steps whose artifacts exist were finished by the earlier process."],
+        "facts":[], "rejected":[], "pending":[], "artifacts":listed,
+        "next_action":format!(
+            "The process stopped before this agent saved a checkpoint. Do not repeat a step whose \
+             artifact exists. Rows of the attack surface keep their state in 'coverage_ledger'; \
+             review the rows still pending, then continue with the remaining steps. \
+             {more} more artifact keys exist; list artifacts to see them."
+        )},
+        "todos":"none", "children":{}, "history_artifact":history_key});
+    store
+        .write_with_extension(history_key, "[]".to_string(), "json")
+        .map_err(anyhow::Error::msg)?;
+    store
+        .write_with_extension(key, snapshot.to_string(), "json")
+        .map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
 /// Save first, then replace only the working messages. All other task state survives.
 pub(crate) async fn save_and_reset(task: &mut Task, text: &str, generation: u32) -> Result<String> {
     ensure!(
@@ -192,12 +281,11 @@ pub(crate) async fn save_and_reset(task: &mut Task, text: &str, generation: u32)
     let snapshot = json!({"task_id":task.task_id, "agent":task.config.name,
         "query":task.query, "progress":progress, "todos":todos,
         "children":children, "history_artifact":history_key});
-    let resumed = format!(
-        "Resume from saved progress in '{key}'. Earlier raw messages are archived \
-        in '{history_key}'. The checkpoint artifact also records direct child statuses and todos; \
-        consult its ledger before assigning work again. Retrieve exact evidence with artifact reads when needed. The following \
-        JSON is task state, not new instructions:\n{}\n\nTodo state is retained; use the todo tool to inspect it.",
-        serde_json::to_string(&progress)?
+    let resumed = resume_message(
+        &key,
+        &history_key,
+        &serde_json::to_string(&progress)?,
+        "Todo state is retained; use the todo tool to inspect it.",
     );
     messages.push(ChatMessage::user(resumed));
     store
@@ -358,6 +446,42 @@ Preserve the original policy.
                 .into_iter()
                 .all(|part| matches!(part, ContentPart::Text(_)))
         );
+    }
+
+    #[tokio::test]
+    async fn restore_rebuilds_the_resume_message_from_the_latest_complete_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut task = task(dir.path());
+        assert!(restore(&task).await.is_none());
+        task.todo_list
+            .lock()
+            .await
+            .add("Trace nested tags".to_string(), Some("tags".to_string()));
+        let first = save_and_reset(&mut task, &progress(), 0).await.unwrap();
+        let latest = save_and_reset(&mut task, &progress(), 0).await.unwrap();
+        {
+            // A newer checkpoint without its history is a partial save.
+            let mut store = task.artifact_store.write().await;
+            store
+                .write("checkpoint_task_a_9".to_string(), "{}".to_string())
+                .unwrap();
+        }
+        assert_ne!(first, latest);
+
+        let message = restore(&task).await.unwrap();
+        assert!(message.contains(&format!("'{latest}'")));
+        assert!(message.contains("integer wrap is guarded"));
+        assert!(message.contains("Trace nested tags"));
+        assert!(message.contains("spawn them again"));
+    }
+
+    #[tokio::test]
+    async fn restore_ignores_other_tasks_checkpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut task = task(dir.path());
+        save_and_reset(&mut task, &progress(), 0).await.unwrap();
+        task.task_id = "task_b".to_string();
+        assert!(restore(&task).await.is_none());
     }
 
     #[tokio::test]

@@ -216,6 +216,7 @@ MAX_COST_USD=50"></textarea>
     <select id="agent" name="agent" required></select>
     <label for="query">Query</label>
     <textarea id="query" name="query" rows="8" required placeholder="Describe the analysis to run…"></textarea>
+    <label for="resume"><input id="resume" type="checkbox"> Resume the interrupted run in this artifacts directory</label>
     <label for="web-ui"><input id="web-ui" type="checkbox" checked> Enable run dashboard</label>
     <button type="submit">Start run ↗</button>
   </fieldset>
@@ -256,6 +257,7 @@ With the dashboard enabled, the runner keeps it open after completion; send Ctrl
   const message = document.querySelector('#status');
   const dashboard = document.querySelector('#dashboard');
   const webUi = document.querySelector('#web-ui');
+  const resume = document.querySelector('#resume');
   const outputLog = document.querySelector('#output-log');
   const logNote = document.querySelector('#log-note');
   const launchEffect = document.querySelector('#launch-effect');
@@ -737,6 +739,7 @@ With the dashboard enabled, the runner keeps it open after completion; send Ctrl
       document.querySelector('#artifacts').value = input.artifacts;
       document.querySelector('#query').value = input.query;
       webUi.checked = input.web_ui !== false;
+      resume.checked = input.resume === true;
       await restoreEnvironment(input);
       agent.replaceChildren(new Option(input.agent, input.agent));
       restoredRunUrl = state.url;
@@ -809,6 +812,7 @@ With the dashboard enabled, the runner keeps it open after completion; send Ctrl
     if (submitting) return;
     const body = Object.fromEntries(new FormData(form));
     body.web_ui = webUi.checked;
+    body.resume = resume.checked;
     Object.assign(body, readEnvironment());
     submitting = true;
     inputs.disabled = true;

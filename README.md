@@ -77,6 +77,7 @@ flawrence-runner --agent <name> --directory <target> [--artifacts <dir>] "<query
 | --- | --- |
 | `-d`, `--directory` | The target codebase. |
 | `--artifacts` | Output directory. Without it the runner creates `artifacts-<hex>/` and prints the name. |
+| `--resume` | Continue the interrupted run in `--artifacts`. See [context-checkpoints.md](docs/context-checkpoints.md#resuming-a-run). |
 | `-m`, `--model` | Model for every agent in this run. |
 | `-c`, `--concurrent` / `-n`, `--runs` | Run the root agent `n` times, `c` at a time. |
 | `-s`, `--schedule 22:00-06:00` | Only call the model inside this daily window, in UTC. |

@@ -57,6 +57,11 @@ Start opens the run dashboard in a new tab.
 If the browser blocks the tab, use the link on the launcher page.
 Untick **Enable run dashboard** to run without it.
 
+Tick **Resume the interrupted run in this artifacts directory** to continue a run that was killed or froze.
+Keep the same target, artifacts directory, agent and query.
+A finished run is left alone.
+See [context-checkpoints.md](context-checkpoints.md#resuming-a-run).
+
 Runner output goes to `launcher.log` in the artifacts directory.
 The panel at the bottom of the launcher shows the last 1000 lines.
 

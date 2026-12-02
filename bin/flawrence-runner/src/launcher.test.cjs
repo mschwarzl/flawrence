@@ -55,7 +55,7 @@ class Element {
 
 async function launcher(overrides = {}) {
   const ids = ['form', 'inputs', 'agent', 'env', 'effective-env', 'env-note', 'env-controls',
-    'environment-section', 'interrupt', 'status', 'dashboard', 'web-ui', 'output-log', 'log-note', 'directory', 'artifacts', 'query', 'launch-effect'];
+    'environment-section', 'interrupt', 'status', 'dashboard', 'web-ui', 'resume', 'output-log', 'log-note', 'directory', 'artifacts', 'query', 'launch-effect'];
   const elements = Object.fromEntries(ids.map(id => [id, new Element()]));
   elements.submit = new Element();
   elements['launch-effect'].hidden = true;
@@ -333,6 +333,21 @@ test('disabling the dashboard submits false, skips the popup and restores the ch
   assert.equal(app.starts[1].web_ui, true);
   assert.equal(app.openedTabs.length, 1);
   assert.equal(app.elements.dashboard.hidden, false);
+});
+
+test('resume checkbox is off by default, is submitted, and is restored on polling', async () => {
+  const app = await launcher();
+  await app.elements.form.emit('submit');
+  assert.equal(app.starts[0].resume, false);
+  app.state.running = false;
+  await app.run('poll()');
+  app.elements.resume.checked = true;
+  await app.elements.form.emit('submit');
+  assert.equal(app.starts[1].resume, true);
+  app.run('restoredRunUrl = null');
+  app.elements.resume.checked = false;
+  await app.run('poll()');
+  assert.equal(app.elements.resume.checked, true);
 });
 
 test('rejected starts clear the effect and timers without opening a tab, and retries work', async () => {

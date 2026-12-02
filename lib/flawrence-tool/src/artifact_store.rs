@@ -40,6 +40,9 @@ fn extension_to_mime(extension: &str) -> &'static str {
     }
 }
 
+/// Findings-dir subdirectories artifacts are flushed into; `""` is the root.
+const ARTIFACT_SUBDIRS: [&str; 5] = ["", "draft", "attack-surface", "reproducers", "advisories"];
+
 /// A shared key-value store scoped to a task tree.
 /// All tasks in the same tree (root + descendants) share one instance.
 /// Keys must match `[a-z0-9_]+`. Writes are write-once (fail if key exists).
@@ -60,6 +63,50 @@ impl ArtifactStore {
             output_dir,
             session_id,
         }))
+    }
+
+    /// Reload the artifacts one earlier run wrote into `output_dir`.
+    ///
+    /// Only files of `session_id` are read, so an unrelated run sharing the
+    /// directory is not mixed in. New writes continue under the same session,
+    /// next to the files that were reloaded. Write-once still holds: a reloaded
+    /// key cannot be written again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an artifact file of that session cannot be read.
+    pub fn resume_shared(
+        output_dir: PathBuf,
+        session_id: &str,
+    ) -> Result<SharedArtifactStore, String> {
+        let prefix = format!("{session_id}_");
+        let mut artifacts = HashMap::new();
+        for subdir in ARTIFACT_SUBDIRS {
+            let Ok(entries) = std::fs::read_dir(output_dir.join(subdir)) else {
+                continue;
+            };
+            for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+                let Some((key, extension)) = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_prefix(&prefix))
+                    .and_then(|rest| rest.rsplit_once('.'))
+                else {
+                    continue;
+                };
+                if Self::validate_key(key).is_err() || !path.is_file() {
+                    continue;
+                }
+                let content = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("Failed to reload '{}': {}", path.display(), e))?;
+                artifacts.insert(key.to_string(), ArtifactEntry::new(content, extension));
+            }
+        }
+        Ok(Arc::new(RwLock::new(Self {
+            artifacts,
+            output_dir: Some(output_dir),
+            session_id: session_id.to_string(),
+        })))
     }
 
     /// Generate a random 4-byte hex session ID (8 hex characters).
@@ -307,6 +354,44 @@ mod tests {
             output_dir: None,
             session_id: "deadbeef".to_string(),
         }
+    }
+
+    #[test]
+    fn resume_shared_reloads_only_the_named_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = ArtifactStore::new_shared(Some(dir.path().to_path_buf()));
+        let other = ArtifactStore::new_shared(Some(dir.path().to_path_buf()));
+        let session = {
+            let mut store = first.blocking_write();
+            store
+                .write("threat_model".into(), "## model".into())
+                .unwrap();
+            store
+                .write_with_extension("finding_one".into(), "{\"k\":1}".into(), "json")
+                .unwrap();
+            store.append("shared_claimed_sinks", "sink_a").unwrap();
+            store.session_id().to_string()
+        };
+        other
+            .blocking_write()
+            .write("unrelated".into(), "x".into())
+            .unwrap();
+
+        let resumed = ArtifactStore::resume_shared(dir.path().to_path_buf(), &session).unwrap();
+        let mut store = resumed.blocking_write();
+        assert_eq!(
+            store.keys(),
+            vec!["finding_one", "shared_claimed_sinks", "threat_model"]
+        );
+        assert_eq!(store.read("threat_model").unwrap(), "## model");
+        assert_eq!(store.read_entry("finding_one").unwrap().extension, "json");
+        assert!(store.write("threat_model".into(), "again".into()).is_err());
+        store.append("shared_claimed_sinks", "sink_b").unwrap();
+        assert_eq!(
+            store.read("shared_claimed_sinks").unwrap(),
+            "sink_a\nsink_b\n"
+        );
+        assert_eq!(store.session_id(), session);
     }
 
     #[test]

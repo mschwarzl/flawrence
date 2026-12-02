@@ -14,6 +14,7 @@ use flawrence_task::logging::CustomFormat;
 use flawrence_task::pool::TaskPool;
 use flawrence_tool::config::{ClientMode, Config};
 use flawrence_tool::registry;
+use flawrence_tool::run_manifest::{RunLock, RunManifest, RunStatus};
 use flawrence_tool::runtime::RuntimeContext;
 use flawrence_tool::scheduling::Schedule;
 use flawrence_tool::shutdown::{ABORT, ShutdownSignal};
@@ -80,6 +81,12 @@ struct Cli {
     /// Host address for the web UI server.
     #[arg(long, default_value = "127.0.0.1")]
     web_ui_host: String,
+
+    /// Continue the run that last used --artifacts instead of starting a new one.
+    /// Run it with the same agent, directory and query. A finished run is left
+    /// as it is, and a directory without a run starts a new one.
+    #[arg(long)]
+    resume: bool,
 
     /// Load all agents from the agents directory (eager load).
     /// By default, only agents reachable from --agent are loaded.
@@ -212,6 +219,13 @@ async fn main() -> Result<()> {
         eprintln!(
             "Error: --runs ({}) must be >= --concurrent ({})",
             n, concurrent
+        );
+        std::process::exit(1);
+    }
+
+    if cli.resume && (cli.artifacts.is_none() || max_runs != Some(1) || cli.schedule.is_some()) {
+        eprintln!(
+            "Error: --resume needs --artifacts and a single run (no --concurrent, --runs or --schedule)"
         );
         std::process::exit(1);
     }
@@ -582,6 +596,35 @@ async fn main() -> Result<()> {
         dir
     };
 
+    // Held until the process ends, so a killed or frozen runner releases it and
+    // a live one cannot be resumed underneath.
+    let _run_lock = RunLock::acquire(&artifacts_dir)?;
+    let resume = match cli
+        .resume
+        .then(|| RunManifest::load(&artifacts_dir))
+        .transpose()?
+    {
+        Some(Some(manifest)) if manifest.status == RunStatus::Completed => {
+            eprintln!(
+                "The run in this artifacts directory is already complete; nothing to resume."
+            );
+            return Ok(());
+        }
+        Some(Some(manifest)) => {
+            manifest.ensure_matches(&parsed_agent.name, &query, &base_directory)?;
+            eprintln!(
+                "Resuming the {:?} run from its latest checkpoint",
+                manifest.status
+            );
+            Some(manifest)
+        }
+        Some(None) => {
+            eprintln!("No earlier run in this artifacts directory; starting a new one.");
+            None
+        }
+        None => None,
+    };
+
     let global_usage = runtime.global_usage.clone();
     let worktrees = runtime.worktrees.clone();
     eprintln!("Worktree isolation: {}", worktrees.describe());
@@ -738,6 +781,7 @@ async fn main() -> Result<()> {
             )
         }),
     )
+    .with_resume(resume)
     .with_job_registry(job_registry.clone());
 
     /// Write the shared checkout's patch and restore it once the pool is done.
