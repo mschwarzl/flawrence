@@ -17,17 +17,6 @@ use crate::checkpoint::{self, ContextHistory};
 use crate::enum_hints::{dictionary_suggestion, is_vetoed, negation_forbids, negation_suggestion};
 use flawrence_agent::FieldGrounding;
 
-#[derive(Debug)]
-pub(crate) struct BudgetError(String);
-
-impl std::fmt::Display for BudgetError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for BudgetError {}
-
 /// What a bash-capable agent may do to its environment, when the environment is
 /// ours to change.
 ///
@@ -665,27 +654,24 @@ impl TaskLoop {
         if let Some(max_tokens) = self.runtime.config.max_total_tokens
             && total_tokens >= max_tokens
         {
-            return Err(BudgetError(format!(
+            anyhow::bail!(
                 "Token budget exhausted: {total_tokens} tokens used \
                  (>= MAX_TOTAL_TOKENS = {max_tokens}); halting run"
-            ))
-            .into());
+            );
         }
         if let Some(max_cost) = self.runtime.config.max_cost_usd {
             if flawrence_chat::model_pricing(model).is_none() {
-                return Err(BudgetError(format!(
+                anyhow::bail!(
                     "No pricing is available for model '{model}', so the MAX_COST_USD cap \
                      cannot be enforced. Set TOKEN_COST_INPUT and TOKEN_COST_OUTPUT to price \
                      this model, or unset MAX_COST_USD to run without a cost cap."
-                ))
-                .into());
+                );
             }
             if total_cost >= max_cost {
-                return Err(BudgetError(format!(
+                anyhow::bail!(
                     "Cost budget exhausted: ${total_cost:.2} spent \
                      (>= MAX_COST_USD = ${max_cost:.2}); halting run"
-                ))
-                .into());
+                );
             }
         }
         Ok(())
