@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use termimad::MadSkin;
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
 use tracing::info;
 
 use flawrence_agent::AgentConfig;
@@ -172,10 +172,11 @@ impl TaskPool {
                             join_set.abort_all();
                             // Collect anything that completed just before the abort.
                             while let Some(result) = join_set.join_next().await {
-                                if let Ok(run) = result {
-                                    Self::handle_run_result(
+                                match result {
+                                    Ok(run) => Self::handle_run_result(
                                         run, report, &mut last_error,
-                                    ).await;
+                                    ).await,
+                                    Err(error) => Self::record_join_error(&error, &mut last_error),
                                 }
                             }
                             break;
@@ -190,12 +191,7 @@ impl TaskPool {
                                 run, report, &mut last_error,
                             ).await;
                         }
-                        Err(e) => {
-                            // JoinError (panic or cancellation)
-                            if !e.is_cancelled() {
-                                eprintln!("Task panicked: {e}");
-                            }
-                        }
+                        Err(error) => Self::record_join_error(&error, &mut last_error),
                     }
 
                     if join_set.is_empty() {
@@ -219,6 +215,16 @@ impl TaskPool {
         }
 
         Ok(())
+    }
+
+    /// Count a run task that panicked as a failed run, so the process exits
+    /// non-zero and the usage summary prints. A cancelled task is not a failure.
+    fn record_join_error(error: &JoinError, last_error: &mut Option<String>) {
+        if error.is_cancelled() {
+            return;
+        }
+        eprintln!("Run failed: {error}");
+        *last_error = Some(error.to_string());
     }
 
     async fn handle_run_result(
@@ -878,6 +884,31 @@ Review parser and return a final report.
                 usize::from(child_mode)
             );
         }
+    }
+
+    struct PanicClient;
+
+    #[async_trait::async_trait]
+    impl flawrence_api::ChatClient for PanicClient {
+        async fn chat_completion(
+            &self,
+            _model: &str,
+            _request: ChatRequest,
+            _options: Option<&ChatOptions>,
+        ) -> anyhow::Result<ChatResponse> {
+            panic!("provider client bug")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicked_run_fails_the_pool() {
+        let mut pool = test_pool("Review parser").await;
+        pool.artifacts_dir = None;
+        Arc::get_mut(&mut pool.runtime).unwrap().client = Arc::new(PanicClient);
+
+        let error = pool.run().await.unwrap_err();
+
+        assert!(error.to_string().contains("provider client bug"), "{error}");
     }
 
     #[async_trait::async_trait]
