@@ -54,7 +54,8 @@ pub struct Task {
     pub context_size: u32,
     /// Cumulative token usage across all iterations, per model (shared for log formatter access)
     pub usage: SharedUsage,
-    /// Cumulative usage for the complete root run, including failed child paths.
+    /// Usage of the whole run, including failed child paths. The runtime's
+    /// global usage, since one process runs one root task.
     pub run_usage: SharedUsage,
     /// Ancestor task titles (from root to immediate parent)
     pub ancestors: Vec<String>,

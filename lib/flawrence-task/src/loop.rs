@@ -261,7 +261,6 @@ fn make_task_spawner() -> TaskSpawner {
          title,
          artifact_store,
          event_log,
-         run_usage,
          task_id,
          parent_task_id| {
             Box::pin(async move {
@@ -274,7 +273,6 @@ fn make_task_spawner() -> TaskSpawner {
                     title,
                     artifact_store,
                     event_log,
-                    run_usage,
                     task_id,
                     parent_task_id,
                 )
@@ -568,15 +566,8 @@ impl TaskLoop {
             cache_read,
             completion_tokens,
         );
-        // Update global usage (real-time cross-session total)
+        // Usage of the whole run
         self.runtime.global_usage.lock().unwrap().add(
-            model,
-            uncached_input,
-            cache_write,
-            cache_read,
-            completion_tokens,
-        );
-        self.task.run_usage.lock().unwrap().add(
             model,
             uncached_input,
             cache_write,
@@ -769,7 +760,6 @@ impl TaskLoop {
                 self.task.todo_list.clone(),
                 self.task.artifact_store.clone(),
                 self.task.event_log.clone(),
-                self.task.run_usage.clone(),
                 self.task.task_id.clone(),
                 make_task_spawner(),
             );
