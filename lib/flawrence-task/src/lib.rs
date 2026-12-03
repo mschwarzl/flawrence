@@ -10,7 +10,7 @@ use anyhow::Result;
 use std::sync::Arc;
 
 use flawrence_agent::AgentConfig;
-use flawrence_chat::{SharedUsage, TaskOutput};
+use flawrence_chat::TaskOutput;
 use flawrence_tool::artifact_store::SharedArtifactStore;
 use flawrence_tool::event_log::SharedEventLog;
 use flawrence_tool::runtime::RuntimeContext;
@@ -42,7 +42,6 @@ pub async fn run_task(
     title: Option<String>,
     artifact_store: SharedArtifactStore,
     event_log: SharedEventLog,
-    run_usage: SharedUsage,
     task_id: String,
     parent_task_id: Option<String>,
 ) -> Result<TaskOutput> {
@@ -63,7 +62,7 @@ pub async fn run_task(
         title,
         artifact_store,
         event_log,
-        run_usage,
+        runtime.global_usage.clone(),
         parent_task_id,
     )?;
     let mut task_loop = TaskLoop::new(runtime, task);
