@@ -33,7 +33,7 @@ The runner also loads `.env` from the working directory unless you pass `--no-do
 | `MAX_AGENT_DEPTH` | How deep subagents can nest. Default 5. |
 | `MAX_TOKENS` | Output tokens per response. Default 65536. |
 | `MAX_CONTEXT_TOKENS` | Context window of the smallest model you use. The runner checkpoints agents before they reach it. See [context-checkpoints.md](context-checkpoints.md). |
-| `FLAWRENCE_MAX_PARALLEL_AGENTS` | Direct subagents that run at the same time across all runs. Default 40. Deeper agents do not count. |
+| `FLAWRENCE_MAX_PARALLEL_AGENTS` | Direct subagents that run at the same time. Default 40. Deeper agents do not count. |
 | `FLAWRENCE_AGENT_MEMORY_MB` | Memory watchdog per direct subagent tree, in MiB. Off by default. See [agent-memory.md](agent-memory.md). |
 
 The cost and token limits are checked after each response.

@@ -78,7 +78,6 @@ flawrence-runner --agent <name> --directory <target> [--artifacts <dir>] "<query
 | `-d`, `--directory` | The target codebase. |
 | `--artifacts` | Output directory. Without it the runner creates `artifacts-<hex>/` and prints the name. |
 | `-m`, `--model` | Model for every agent in this run. |
-| `-c`, `--concurrent` / `-n`, `--runs` | Run the root agent `n` times, `c` at a time. |
 | `-s`, `--schedule 22:00-06:00` | Only call the model inside this daily window, in UTC. |
 | `--arg key=value` | Fill a `{{key}}` placeholder in the agent prompts. |
 | `--input-artifact key=path` | Load a file as a read-only artifact before the run starts. |
@@ -88,6 +87,7 @@ flawrence-runner --agent <name> --directory <target> [--artifacts <dir>] "<query
 | `--load-all` | Load every agent, not only the ones the root agent can reach. |
 
 You can also pipe the query through stdin.
+To review a target several times, start separate runs with separate `--artifacts` directories.
 
 Each run writes its final report to `<session>_summary.md` in the artifacts directory.
 Findings never leave your machine unless you call `submit_finding` with `live=true` and set `FLAWRENCE_VULN_INGEST_LIVE=1`.

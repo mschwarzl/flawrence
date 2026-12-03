@@ -10,9 +10,9 @@
 //!
 //! - `0` [`RUNNING`]: normal operation.
 //! - `1` [`DRAINING`]: stop starting new work, let in-flight work finish.
-//! - `2` [`CONSOLIDATE`]: cancel in-flight subagents, but let each root loop
+//! - `2` [`CONSOLIDATE`]: cancel in-flight subagents, but let the root loop
 //!   keep running so it can submit what was found and write its summary.
-//! - `3` [`ABORT`]: stop everything, including the root loops.
+//! - `3` [`ABORT`]: stop everything, including the root loop.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -22,9 +22,9 @@ use tokio::sync::Notify;
 pub const RUNNING: u8 = 0;
 /// Finish in-flight work, start nothing new.
 pub const DRAINING: u8 = 1;
-/// Cancel in-flight subagents, let root loops consolidate and submit.
+/// Cancel in-flight subagents, let the root loop consolidate and submit.
 pub const CONSOLIDATE: u8 = 2;
-/// Stop everything, root loops included.
+/// Stop everything, root loop included.
 pub const ABORT: u8 = 3;
 
 /// A monotonic shutdown level shared across the whole task tree.

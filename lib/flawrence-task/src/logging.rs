@@ -19,7 +19,7 @@ pub struct TaskContext {
     pub iteration_count: Cell<u32>,
     /// Per-task cumulative usage (same Arc the task loop writes to)
     pub task_usage: SharedUsage,
-    /// Global usage across all concurrent sessions
+    /// Global usage of the whole run, across all tasks
     pub global_usage: SharedUsage,
 }
 

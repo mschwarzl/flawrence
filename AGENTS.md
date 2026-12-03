@@ -184,7 +184,7 @@ for item in &items {
 
 ### Error handling
 
-This workspace uses `anyhow` throughout: `anyhow::Result`, `bail!`, `ensure!`, and `context` / `with_context`. It does not use `thiserror`. When a caller needs to inspect or downcast a specific failure (for example to read billable usage or a retry flag off it), define a small typed error by hand, the way `OpenAiResponseError` and `BudgetError` do: a `struct` or `enum` with an `impl std::fmt::Display` and an empty `impl std::error::Error`.
+This workspace uses `anyhow` throughout: `anyhow::Result`, `bail!`, `ensure!`, and `context` / `with_context`. It does not use `thiserror`. When a caller needs to inspect or downcast a specific failure (for example to read billable usage or a retry flag off it), define a small typed error by hand, the way `OpenAiResponseError` does: a `struct` or `enum` with an `impl std::fmt::Display` and an empty `impl std::error::Error`.
 
 Lean on `?`, which lets `anyhow` convert any `std::error::Error` automatically.
 

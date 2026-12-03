@@ -11,13 +11,14 @@ use flawrence_tool::artifact_store::{ArtifactStore, SharedArtifactStore};
 use flawrence_tool::event_log::{EventLog, SharedEventLog};
 use flawrence_tool::runtime::RuntimeContext;
 
-use super::r#loop::BudgetError;
 use super::run_task;
 use crate::ui::JobRegistry;
 
-/// Result from a single spawned run, including artifact metadata.
+/// Job id of the run, used for the transcript file and the web UI registry.
+const RUN_JOB_ID: &str = "run-1";
+
+/// Result from the spawned run, including artifact metadata.
 struct RunResult {
-    run_id: usize,
     outcome: anyhow::Result<flawrence_chat::TaskOutput>,
     session_id: String,
     artifact_count: usize,
@@ -49,19 +50,16 @@ fn fenced(content: &str) -> String {
     format!("{fence}text\n{}\n{fence}", content.trim_end())
 }
 
-/// Runs multiple copies of the same agent+prompt concurrently, replenishing
-/// as each completes. Prints results per-completion and an aggregate summary
-/// on exit (including Ctrl+C).
+/// Runs the root agent once and handles Ctrl+C escalation, transcripts and
+/// the final summary.
 pub struct TaskPool {
     runtime: Arc<RuntimeContext>,
     agent: AgentConfig,
     query: String,
-    concurrency: usize,
-    max_runs: Option<usize>,
     artifacts_dir: Option<PathBuf>,
     plain_output: bool,
-    /// Optional directory where each run's transcript is dumped on
-    /// completion as `run-<n>.json`. `None` disables transcript writing.
+    /// Optional directory where the run's transcript is dumped on
+    /// completion as `run-1.json`. `None` disables transcript writing.
     transcript_dir: Option<PathBuf>,
     /// When true, subscribe to the event log and print each event in real-time.
     verbose: bool,
@@ -71,7 +69,7 @@ pub struct TaskPool {
     run_configuration: String,
     /// Optional registry for web UI tracking.
     job_registry: Option<Arc<JobRegistry>>,
-    /// Input artifacts pre-loaded into each run's artifact store.
+    /// Input artifacts pre-loaded into the run's artifact store.
     /// Each tuple is (key, content, extension).
     input_artifacts: Vec<(String, String, String)>,
 }
@@ -85,8 +83,6 @@ impl TaskPool {
         runtime: Arc<RuntimeContext>,
         agent: AgentConfig,
         query: String,
-        concurrency: usize,
-        max_runs: Option<usize>,
         artifacts_dir: Option<PathBuf>,
         plain_output: bool,
         transcript_dir: Option<PathBuf>,
@@ -111,8 +107,6 @@ impl TaskPool {
             runtime,
             agent,
             query,
-            concurrency,
-            max_runs,
             artifacts_dir,
             plain_output,
             transcript_dir,
@@ -142,17 +136,9 @@ impl TaskPool {
             run_configuration: &self.run_configuration,
         };
         let mut join_set: JoinSet<RunResult> = JoinSet::new();
-        let mut next_run: usize = 0;
-        let mut completed: usize = 0;
-        let mut failed: usize = 0;
-        let mut shutting_down = false;
         let mut last_error: Option<String> = None;
 
-        // Seed the initial batch
-        while next_run < self.concurrency && !self.run_limit_reached(next_run) {
-            self.spawn_run(&mut join_set, next_run);
-            next_run += 1;
-        }
+        self.spawn_run(&mut join_set);
 
         loop {
             tokio::select! {
@@ -161,62 +147,48 @@ impl TaskPool {
                 _ = tokio::signal::ctrl_c() => {
                     // Each Ctrl+C escalates the shared shutdown level by one.
                     use flawrence_tool::shutdown::{CONSOLIDATE, DRAINING};
-                    let in_flight = join_set.len();
                     match self.runtime.shutdown.escalate() {
                         DRAINING => {
-                            // First: start nothing new, let in-flight runs finish.
-                            shutting_down = true;
+                            // First: start no new subagents, let in-flight work finish.
                             eprintln!(
-                                "\nShutting down, waiting for {in_flight} in-flight run(s) to finish... \
-                                 (Ctrl+C again to cancel them and consolidate what was found)"
+                                "\nShutting down, waiting for in-flight work to finish... \
+                                 (Ctrl+C again to cancel subagents and consolidate what was found)"
                             );
                         }
                         CONSOLIDATE => {
                             // Second: cancel in-flight subagents (their futures are
-                            // dropped by the spawner) but let each root loop keep
+                            // dropped by the spawner) but let the root loop keep
                             // running so it can submit findings and write a summary.
                             // This still calls the model, so it costs some tokens.
-                            shutting_down = true;
                             eprintln!(
-                                "\nCancelling in-flight subagents and consolidating findings from \
-                                 {in_flight} run(s) (this still uses the model)... \
+                                "\nCancelling in-flight subagents and consolidating findings \
+                                 (this still uses the model)... \
                                  (Ctrl+C again to force-quit without a summary)"
                             );
                         }
                         _ => {
                             // Third (ABORT): stop everything, summary included.
-                            eprintln!("\nForce-quit — aborting all runs...");
+                            eprintln!("\nForce-quit — aborting the run...");
                             join_set.abort_all();
                             // Collect anything that completed just before the abort.
                             while let Some(result) = join_set.join_next().await {
                                 if let Ok(run) = result {
                                     Self::handle_run_result(
-                                        run, report,
-                                        &mut completed, &mut failed, &mut last_error,
+                                        run, report, &mut last_error,
                                     ).await;
                                 }
                             }
                             break;
                         }
                     }
-                    // Don't spawn new runs; let the loop drain naturally.
                 }
 
                 Some(result) = join_set.join_next() => {
                     match result {
                         Ok(run) => {
-                            let terminal_budget_error = run
-                                .outcome
-                                .as_ref()
-                                .err()
-                                .is_some_and(|error| {
-                                    error.downcast_ref::<BudgetError>().is_some()
-                                });
                             Self::handle_run_result(
-                                run, report,
-                                &mut completed, &mut failed, &mut last_error,
+                                run, report, &mut last_error,
                             ).await;
-                            shutting_down |= terminal_budget_error;
                         }
                         Err(e) => {
                             // JoinError (panic or cancellation)
@@ -226,18 +198,6 @@ impl TaskPool {
                         }
                     }
 
-                    if self.budget_exhausted() {
-                        shutting_down = true;
-                        eprintln!("Cumulative budget reached; no new runs will be started.");
-                    }
-
-                    // Replenish unless shutting down or limit reached
-                    if !shutting_down && !self.run_limit_reached(next_run) {
-                        self.spawn_run(&mut join_set, next_run);
-                        next_run += 1;
-                    }
-
-                    // All done?
                     if join_set.is_empty() {
                         break;
                     }
@@ -247,15 +207,14 @@ impl TaskPool {
             }
         }
 
-        if completed > 1 || failed > 0 {
+        // A failed run prints no session statistics, so show what it cost.
+        if last_error.is_some() {
             let global_usage = self.runtime.global_usage.lock().unwrap().clone();
-            Self::print_aggregate_summary(completed, &global_usage);
+            Self::print_usage_summary(&global_usage);
         }
 
-        // Propagate error for single-run mode so the process exits non-zero
-        if self.max_runs == Some(1)
-            && let Some(err) = last_error
-        {
+        // Propagate the error so the process exits non-zero.
+        if let Some(err) = last_error {
             anyhow::bail!("{}", err);
         }
 
@@ -265,32 +224,23 @@ impl TaskPool {
     async fn handle_run_result(
         run: RunResult,
         report: RunReport<'_>,
-        completed: &mut usize,
-        failed: &mut usize,
         last_error: &mut Option<String>,
     ) {
         // Persist transcript before printing the summary so the file is on
         // disk even if printing panics.
         if let Some(dir) = report.transcript_dir
-            && let Err(e) = Self::write_transcript(&run.event_log, dir, run.run_id).await
+            && let Err(e) = Self::write_transcript(&run.event_log, dir).await
         {
-            tracing::warn!(error = %e, run_id = run.run_id + 1, "Failed to write transcript");
+            tracing::warn!(error = %e, "Failed to write transcript");
         }
 
         match run.outcome {
             Ok(output) => {
-                Self::print_run_result(
-                    run.run_id,
-                    &output,
-                    &run.session_id,
-                    run.artifact_count,
-                    report,
-                );
-                *completed += 1;
+                Self::print_run_result(&output, &run.session_id, run.artifact_count, report);
             }
             Err(e) => {
                 eprintln!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-                eprintln!("Run #{} failed", run.run_id + 1);
+                eprintln!("Run failed");
                 eprintln!("Error: {e}");
                 eprintln!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
                 // The run never wrote its own summary, so recover one from the
@@ -320,37 +270,21 @@ impl TaskPool {
                     }
                 }
                 *last_error = Some(format!("{e}"));
-                *completed += 1;
-                *failed += 1;
             }
         }
-    }
-
-    fn budget_exhausted(&self) -> bool {
-        let usage = self.runtime.global_usage.lock().unwrap();
-        budget_reached(
-            &usage,
-            self.runtime.config.max_total_tokens,
-            self.runtime.config.max_cost_usd,
-        )
     }
 
     async fn write_transcript(
         event_log: &SharedEventLog,
         dir: &std::path::Path,
-        run_id: usize,
     ) -> anyhow::Result<()> {
-        let path = dir.join(format!("run-{}.json", run_id + 1));
+        let path = dir.join(format!("{RUN_JOB_ID}.json"));
         event_log.finish_transcript().await?;
         eprintln!("Transcript: {}", path.display());
         Ok(())
     }
 
-    fn run_limit_reached(&self, next_run: usize) -> bool {
-        self.max_runs.is_some_and(|max| next_run >= max)
-    }
-
-    fn spawn_run(&self, join_set: &mut JoinSet<RunResult>, run_id: usize) {
+    fn spawn_run(&self, join_set: &mut JoinSet<RunResult>) {
         let runtime = self.runtime.clone();
         let agent = self.agent.clone();
         let query = self.query.clone();
@@ -362,21 +296,16 @@ impl TaskPool {
         let agent_name = self.agent.name.clone();
         let target = self.runtime.base_directory.to_string_lossy().to_string();
 
-        info!(run = run_id + 1, "Starting run");
+        info!("Starting run");
 
         let input_artifacts = self.input_artifacts.clone();
 
         join_set.spawn(async move {
             let event_log = EventLog::new();
-            info!(
-                run = run_id + 1,
-                limit = event_log.max_events(),
-                "Dashboard event retention"
-            );
+            info!(limit = event_log.max_events(), "Dashboard event retention");
             if let Some(directory) = transcript_dir {
-                let job_id = format!("run-{}", run_id + 1);
-                let path = directory.join(format!("{job_id}.json"));
-                if let Err(error) = event_log.enable_transcript(&path, &job_id).await {
+                let path = directory.join(format!("{RUN_JOB_ID}.json"));
+                if let Err(error) = event_log.enable_transcript(&path, RUN_JOB_ID).await {
                     tracing::warn!(%error, "Failed to create transcript");
                 }
             }
@@ -389,7 +318,6 @@ impl TaskPool {
                         store.write_with_extension(key.clone(), content.clone(), extension)
                     {
                         return RunResult {
-                            run_id,
                             outcome: Err(anyhow::anyhow!(
                                 "Failed to load input artifact '{}': {}",
                                 key,
@@ -411,7 +339,7 @@ impl TaskPool {
             if let Some(ref registry) = job_registry {
                 registry
                     .insert(
-                        run_id,
+                        0,
                         task_id.clone(),
                         agent_name.clone(),
                         query.clone(),
@@ -424,7 +352,7 @@ impl TaskPool {
             if verbose {
                 Self::spawn_verbose_printer(event_log.clone(), task_id.clone());
             }
-            let title = format!("run#{} ({})", run_id + 1, session_id);
+            let title = format!("run#1 ({session_id})");
             let outcome = run_task(
                 runtime,
                 &agent,
@@ -462,7 +390,6 @@ impl TaskPool {
             }
             let artifact_count = Self::count_artifacts(&artifact_store).await;
             RunResult {
-                run_id,
                 outcome,
                 session_id,
                 artifact_count,
@@ -563,14 +490,13 @@ impl TaskPool {
     }
 
     fn print_run_result(
-        run_id: usize,
         output: &flawrence_chat::TaskOutput,
         session_id: &str,
         artifact_count: usize,
         report: RunReport<'_>,
     ) {
         eprintln!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-        eprintln!("Run #{} — Final Answer:\n", run_id + 1);
+        eprintln!("Final Answer:\n");
 
         if report.plain_output {
             eprintln!("{}", &output.response);
@@ -649,14 +575,6 @@ impl TaskPool {
         row(
             "Transcripts:",
             display_path(self.transcript_dir.as_deref(), "(disabled)"),
-        );
-        row("Concurrency:", self.concurrency.to_string());
-        row(
-            "Total runs:",
-            match self.max_runs {
-                Some(runs) => runs.to_string(),
-                None => "unlimited".to_string(),
-            },
         );
         if let Some(schedule) = &runtime.schedule {
             row("Schedule:", schedule.display());
@@ -740,12 +658,10 @@ impl TaskPool {
         statistics
     }
 
-    fn print_aggregate_summary(completed: usize, usage: &UsageByModel) {
+    fn print_usage_summary(usage: &UsageByModel) {
         eprintln!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-        eprintln!("Aggregate Summary");
+        eprintln!("Usage Summary");
         eprintln!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-        eprintln!("Completed: {} run(s)", completed);
-        eprintln!();
 
         eprintln!("Cost breakdown by model:");
         for (model, usage) in &usage.by_model {
@@ -766,26 +682,9 @@ impl TaskPool {
     }
 }
 
-fn budget_reached(
-    usage: &UsageByModel,
-    max_total_tokens: Option<u64>,
-    max_cost_usd: Option<f64>,
-) -> bool {
-    max_total_tokens.is_some_and(|limit| usage.total_u64() >= limit)
-        || max_cost_usd.is_some_and(|limit| usage.total_cost() >= limit)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn token_budget_stops_pool_replenishment_at_threshold() {
-        let mut usage = UsageByModel::default();
-        usage.add("model", 50, 0, 0, 50);
-        assert!(budget_reached(&usage, Some(100), None));
-        assert!(!budget_reached(&usage, Some(101), None));
-    }
 
     #[test]
     fn persisted_statistics_include_cli_session_fields() {
@@ -1060,8 +959,6 @@ Review parser and return a final report.
             runtime,
             agent,
             query.to_string(),
-            2,
-            Some(3),
             Some(PathBuf::from("/artifacts/run")),
             false,
             None,
@@ -1175,8 +1072,6 @@ Review parser and return a final report.
         assert!(rendered.contains("MAX_TOTAL_TOKENS=1000"));
         assert!(rendered.contains("MAX_COST_USD=unlimited"));
         assert!(rendered.contains("TRAILMARK_BIN="));
-        assert!(rendered.contains("Concurrency: 2"));
-        assert!(rendered.contains("Total runs: 3"));
         assert!(rendered.contains("Code index:"));
         assert!(rendered.contains("Rust: 1"));
     }

@@ -40,12 +40,6 @@ struct Cli {
     #[arg(long)]
     transcripts: Option<PathBuf>,
 
-    #[arg(short = 'c', long)]
-    concurrent: Option<usize>,
-
-    #[arg(short = 'n', long)]
-    runs: Option<usize>,
-
     #[arg(short = 's', long)]
     schedule: Option<String>,
 
@@ -195,26 +189,6 @@ async fn main() -> Result<()> {
         .with(fmt::layer().event_format(CustomFormat::auto()))
         .with(EnvFilter::from_default_env().add_directive(tracing::Level::INFO.into()))
         .init();
-
-    let concurrent = cli.concurrent.unwrap_or(1);
-    if concurrent < 1 {
-        eprintln!("Error: --concurrent must be at least 1");
-        std::process::exit(1);
-    }
-    let max_runs: Option<usize> = match (cli.concurrent, cli.runs) {
-        (_, Some(n)) => Some(n),
-        (Some(_), None) => None,
-        (None, None) => Some(1),
-    };
-    if let Some(n) = max_runs
-        && n < concurrent
-    {
-        eprintln!(
-            "Error: --runs ({}) must be >= --concurrent ({})",
-            n, concurrent
-        );
-        std::process::exit(1);
-    }
 
     let agent_name = &cli.agent;
     let available_tools = registry().tool_names();
@@ -527,13 +501,6 @@ async fn main() -> Result<()> {
         if let Some(ref sched) = schedule {
             eprintln!("Schedule: {}", sched.display());
         }
-        if concurrent > 1 || max_runs.is_none() {
-            eprintln!("Concurrency: {}", concurrent);
-            match max_runs {
-                Some(n) => eprintln!("Total runs: {}", n),
-                None => eprintln!("Total runs: unlimited (Ctrl+C to stop)"),
-            }
-        }
         eprintln!(
             "Ctrl+C: 1x finish in-flight work, 2x cancel subagents but still \
              submit and summarise what was found, 3x force-quit."
@@ -723,8 +690,6 @@ async fn main() -> Result<()> {
         runtime,
         parsed_agent,
         query,
-        concurrent,
-        max_runs,
         Some(artifacts_dir),
         cli.plain,
         cli.transcripts,
