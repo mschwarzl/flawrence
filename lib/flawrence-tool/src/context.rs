@@ -9,7 +9,7 @@ use crate::event_log::{SharedEventLog, TaskEvent};
 use crate::runtime::RuntimeContext;
 use crate::todo_list::SharedTodoList;
 use flawrence_agent::AgentConfig;
-use flawrence_chat::{SharedUsage, TaskOutput};
+use flawrence_chat::TaskOutput;
 
 /// Type for the task spawner function injected by flawrence-task.
 pub type TaskSpawner = Arc<
@@ -21,7 +21,6 @@ pub type TaskSpawner = Arc<
             Option<String>, // title
             SharedArtifactStore,
             SharedEventLog,
-            SharedUsage,    // run_usage (shared by the complete task tree)
             String,         // task_id (assigned by caller; emitted in SubagentSpawned)
             Option<String>, // parent_task_id
         ) -> Pin<Box<dyn Future<Output = Result<TaskOutput>> + Send>>
@@ -43,8 +42,6 @@ pub struct ToolContext {
     pub artifact_store: SharedArtifactStore,
     /// Shared event log (shared across entire task tree)
     pub event_log: SharedEventLog,
-    /// Usage for the complete root run, including failed child paths.
-    pub run_usage: SharedUsage,
     /// task_id of the loop hosting this tool call. Subagent spawns
     /// thread this through as the child's `parent_task_id`.
     pub parent_task_id: String,
@@ -64,7 +61,6 @@ impl ToolContext {
         todo_list: SharedTodoList,
         artifact_store: SharedArtifactStore,
         event_log: SharedEventLog,
-        run_usage: SharedUsage,
         parent_task_id: String,
         task_spawner: TaskSpawner,
     ) -> Self {
@@ -75,7 +71,6 @@ impl ToolContext {
             todo_list,
             artifact_store,
             event_log,
-            run_usage,
             parent_task_id,
             task_spawner,
         }
@@ -174,7 +169,6 @@ impl ToolContext {
                 Some(title),
                 self.artifact_store.clone(),
                 self.event_log.clone(),
-                self.run_usage.clone(),
                 child_task_id.clone(),
                 Some(self.parent_task_id.clone()),
             )
