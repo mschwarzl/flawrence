@@ -33,7 +33,7 @@ pub struct UsageByModel {
 }
 
 /// Thread-safe shared usage tracker.
-/// Used for both per-task usage (read by log formatter) and global cross-session totals.
+/// Used for both per-task usage (read by log formatter) and the usage of the whole run.
 pub type SharedUsage = Arc<Mutex<UsageByModel>>;
 
 impl UsageByModel {

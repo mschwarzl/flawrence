@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use termimad::MadSkin;
-use tokio::task::{JoinError, JoinSet};
+use tokio::task::{JoinError, JoinHandle};
 use tracing::info;
 
 use flawrence_agent::AgentConfig;
@@ -22,12 +22,11 @@ struct RunResult {
     outcome: anyhow::Result<flawrence_chat::TaskOutput>,
     session_id: String,
     artifact_count: usize,
-    /// Per-run transcript log, populated during execution.
+    /// The run's transcript log, populated during execution.
     event_log: SharedEventLog,
 }
 
-/// Everything the per-run reporters need that is not part of the run itself.
-#[derive(Clone, Copy)]
+/// Everything the reporters need that is not part of the run itself.
 struct RunReport<'a> {
     has_artifacts: bool,
     plain_output: bool,
@@ -135,12 +134,8 @@ impl TaskPool {
             artifacts_dir: self.artifacts_dir.as_deref(),
             run_configuration: &self.run_configuration,
         };
-        let mut join_set: JoinSet<RunResult> = JoinSet::new();
-        let mut last_error: Option<String> = None;
-
-        self.spawn_run(&mut join_set);
-
-        loop {
+        let mut run = self.spawn_run();
+        let result = loop {
             tokio::select! {
                 biased;
 
@@ -167,41 +162,23 @@ impl TaskPool {
                             );
                         }
                         _ => {
-                            // Third (ABORT): stop everything, summary included.
+                            // Third (ABORT): stop everything, summary included. The
+                            // run may still have finished just before the abort.
                             eprintln!("\nForce-quit — aborting the run...");
-                            join_set.abort_all();
-                            // Collect anything that completed just before the abort.
-                            while let Some(result) = join_set.join_next().await {
-                                match result {
-                                    Ok(run) => Self::handle_run_result(
-                                        run, report, &mut last_error,
-                                    ).await,
-                                    Err(error) => Self::record_join_error(&error, &mut last_error),
-                                }
-                            }
-                            break;
+                            run.abort();
+                            break (&mut run).await;
                         }
                     }
                 }
 
-                Some(result) = join_set.join_next() => {
-                    match result {
-                        Ok(run) => {
-                            Self::handle_run_result(
-                                run, report, &mut last_error,
-                            ).await;
-                        }
-                        Err(error) => Self::record_join_error(&error, &mut last_error),
-                    }
-
-                    if join_set.is_empty() {
-                        break;
-                    }
-                }
-
-                else => break,
+                result = &mut run => break result,
             }
-        }
+        };
+
+        let last_error = match result {
+            Ok(run) => Self::handle_run_result(run, report).await,
+            Err(error) => Self::join_error_message(&error),
+        };
 
         // A failed run prints no session statistics, so show what it cost.
         if last_error.is_some() {
@@ -217,21 +194,19 @@ impl TaskPool {
         Ok(())
     }
 
-    /// Count a run task that panicked as a failed run, so the process exits
+    /// Treat a run task that panicked as a failed run, so the process exits
     /// non-zero and the usage summary prints. A cancelled task is not a failure.
-    fn record_join_error(error: &JoinError, last_error: &mut Option<String>) {
+    fn join_error_message(error: &JoinError) -> Option<String> {
         if error.is_cancelled() {
-            return;
+            return None;
         }
         eprintln!("Run failed: {error}");
-        *last_error = Some(error.to_string());
+        Some(error.to_string())
     }
 
-    async fn handle_run_result(
-        run: RunResult,
-        report: RunReport<'_>,
-        last_error: &mut Option<String>,
-    ) {
+    /// Write the transcript and print the result. Returns the error of a
+    /// failed run.
+    async fn handle_run_result(run: RunResult, report: RunReport<'_>) -> Option<String> {
         // Persist transcript before printing the summary so the file is on
         // disk even if printing panics.
         if let Some(dir) = report.transcript_dir
@@ -243,6 +218,7 @@ impl TaskPool {
         match run.outcome {
             Ok(output) => {
                 Self::print_run_result(&output, &run.session_id, run.artifact_count, report);
+                None
             }
             Err(e) => {
                 eprintln!("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
@@ -275,7 +251,7 @@ impl TaskPool {
                         Err(_) => tracing::warn!("Findings salvage did not complete"),
                     }
                 }
-                *last_error = Some(format!("{e}"));
+                Some(format!("{e}"))
             }
         }
     }
@@ -290,7 +266,7 @@ impl TaskPool {
         Ok(())
     }
 
-    fn spawn_run(&self, join_set: &mut JoinSet<RunResult>) {
+    fn spawn_run(&self) -> JoinHandle<RunResult> {
         let runtime = self.runtime.clone();
         let agent = self.agent.clone();
         let query = self.query.clone();
@@ -306,7 +282,7 @@ impl TaskPool {
 
         let input_artifacts = self.input_artifacts.clone();
 
-        join_set.spawn(async move {
+        tokio::spawn(async move {
             let event_log = EventLog::new();
             info!(limit = event_log.max_events(), "Dashboard event retention");
             if let Some(directory) = transcript_dir {
@@ -336,7 +312,6 @@ impl TaskPool {
                     }
                 }
             }
-            let run_usage = UsageByModel::new_shared();
             let session_id = {
                 let store = artifact_store.read().await;
                 store.session_id().to_string()
@@ -367,7 +342,6 @@ impl TaskPool {
                 Some(title),
                 artifact_store.clone(),
                 event_log.clone(),
-                run_usage,
                 task_id.clone(),
                 None,
             )
@@ -401,7 +375,7 @@ impl TaskPool {
                 artifact_count,
                 event_log,
             }
-        });
+        })
     }
 
     fn spawn_verbose_printer(event_log: SharedEventLog, task_id: String) {
@@ -717,6 +691,7 @@ mod run_configuration_tests {
     use super::*;
     use flawrence_chat::{ChatOptions, ChatRequest, ChatResponse};
     use flawrence_tool::config::{ClientMode, Config, TokenCostOverride};
+    use tokio::task::JoinSet;
 
     struct StubClient;
 
@@ -866,7 +841,6 @@ Review parser and return a final report.
                 None,
                 artifacts.clone(),
                 EventLog::new(),
-                UsageByModel::new_shared(),
                 "task_root".to_string(),
                 None,
             )
@@ -1013,7 +987,7 @@ Review parser and return a final report.
         let (started, mut receiver) = mpsc::unbounded_channel();
         let task_spawner: TaskSpawner = Arc::new({
             let release = release.clone();
-            move |_, _, _, ancestors, _, _, _, _, _, _| {
+            move |_, _, _, ancestors, _, _, _, _, _| {
                 let release = release.clone();
                 let started = started.clone();
                 Box::pin(async move {
@@ -1032,7 +1006,6 @@ Review parser and return a final report.
             TodoList::new_shared(&[]),
             ArtifactStore::new_shared(None),
             EventLog::new(),
-            UsageByModel::new_shared(),
             "root".into(),
             task_spawner,
         );
