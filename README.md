@@ -129,6 +129,15 @@ To reach api.openai.com over chat completions instead of the Responses API, call
 
 Costs come from [models.dev](https://models.dev).
 Set `TOKEN_COST_INPUT` and `TOKEN_COST_OUTPUT` for models it does not know, or `MAX_COST_USD` cannot be enforced.
+These give every model one price; add `TOKEN_COST_CACHE_READ` and `TOKEN_COST_CACHE_WRITE` so cached input is counted.
+For prices per model without reaching models.dev, point `FLAWRENCE_PRICING_FILE` at a file in its `api.json` format:
+
+```json
+{"anthropic": {"models": {
+  "claude-haiku-5-5": {"cost": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125,
+    "tiers": [{"input": 0.5, "output": 2.5, "cache_read": 0.05, "cache_write": 0.625,
+               "tier": {"type": "context", "size": 100000}}]}}}}}
+```
 
 ## Configuration
 

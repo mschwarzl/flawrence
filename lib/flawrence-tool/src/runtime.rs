@@ -131,9 +131,16 @@ impl RuntimeContext {
                 input: override_cost.input_per_mtok,
                 output: override_cost.output_per_mtok,
                 cache_read: override_cost.cache_read_per_mtok.unwrap_or(0.0),
+                cache_write: override_cost.cache_write_per_mtok.unwrap_or(0.0),
                 ..flawrence_chat::ModelPricing::default()
             });
             tracing::info!("Using TOKEN_COST_INPUT and TOKEN_COST_OUTPUT pricing overrides");
+        } else if let Some(path) = &config.pricing_file {
+            let pricing = flawrence_api::pricing::load_pricing_file(path)
+                .context("failed to load FLAWRENCE_PRICING_FILE")?;
+            let count = pricing.len();
+            flawrence_chat::init_pricing(pricing);
+            tracing::info!("Loaded pricing for {count} models from {}", path.display());
         } else {
             match flawrence_api::pricing::fetch_pricing().await {
                 Ok(pricing) => {

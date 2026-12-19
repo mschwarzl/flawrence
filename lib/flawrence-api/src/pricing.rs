@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use flawrence_chat::{ContextPricingTier, ModelPricing};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -65,6 +65,21 @@ pub async fn fetch_pricing() -> Result<HashMap<String, ModelPricing>> {
         .json()
         .await?;
 
+    flatten_pricing(providers)
+}
+
+/// Read prices from a file in models.dev's `api.json` format
+/// (`FLAWRENCE_PRICING_FILE`), for a run that cannot reach models.dev or needs
+/// prices it does not list. Unlike the `TOKEN_COST_*` override, it prices each
+/// model on its own, with cache writes and context tiers.
+pub fn load_pricing_file(path: &std::path::Path) -> Result<HashMap<String, ModelPricing>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read prices from {}", path.display()))?;
+    pricing_from_json(&text).with_context(|| format!("invalid prices in {}", path.display()))
+}
+
+fn pricing_from_json(text: &str) -> Result<HashMap<String, ModelPricing>> {
+    let providers: HashMap<String, Provider> = serde_json::from_str(text)?;
     flatten_pricing(providers)
 }
 
@@ -142,6 +157,47 @@ fn validate_price(provider: &str, model: &str, name: &str, value: f64) -> Result
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_price_file_prices_each_model_with_cache_writes_and_tiers() {
+        let pricing = pricing_from_json(
+            r#"{"anthropic": {"models": {
+                "claude-haiku-5-5": {"cost": {"input": 0.1, "output": 0.5,
+                    "cache_read": 0.01, "cache_write": 0.125,
+                    "tiers": [{"input": 0.5, "output": 2.5, "cache_read": 0.05,
+                        "cache_write": 0.625, "tier": {"type": "context", "size": 100000}}]}},
+                "claude-sonnet-5-5": {"cost": {"input": 2, "output": 10,
+                    "cache_read": 0.1, "cache_write": 2.5}}}}}"#,
+        )
+        .unwrap();
+        let haiku = &pricing["anthropic/claude-haiku-5-5"];
+        assert_eq!(haiku.cache_write, 0.125);
+        assert_eq!(haiku.context_tiers.len(), 1);
+        assert_eq!(haiku.context_tiers[0].min_input_tokens, 100_000);
+        let sonnet = &pricing["anthropic/claude-sonnet-5-5"];
+        assert_eq!(
+            (sonnet.input, sonnet.output, sonnet.cache_write),
+            (2.0, 10.0, 2.5)
+        );
+    }
+
+    #[test]
+    fn a_missing_or_malformed_price_file_is_an_error_that_names_it() {
+        let dir = std::env::temp_dir().join(format!("flawrence-prices-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.json");
+        let err = load_pricing_file(&missing).unwrap_err();
+        assert!(format!("{err:#}").contains("missing.json"));
+        let bad = dir.join("bad.json");
+        std::fs::write(
+            &bad,
+            r#"{"anthropic": {"models": {"m": {"cost": {"input": -1}}}}}"#,
+        )
+        .unwrap();
+        let err = load_pricing_file(&bad).unwrap_err();
+        assert!(format!("{err:#}").contains("bad.json"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn parses_context_tiers_and_workers_alias() {

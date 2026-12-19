@@ -49,6 +49,8 @@ For a model it does not know, set the prices yourself in USD per million tokens.
 | `TOKEN_COST_INPUT` | Input price. Needs `TOKEN_COST_OUTPUT`. |
 | `TOKEN_COST_OUTPUT` | Output price. Needs `TOKEN_COST_INPUT`. |
 | `TOKEN_COST_CACHE_READ` | Cache read price. Optional. |
+| `TOKEN_COST_CACHE_WRITE` | Cache write price. Optional; unset, cache writes count as free. Anthropic models bill them at 1.25 times the input price. |
+| `FLAWRENCE_PRICING_FILE` | Prices for each model, read from a file in models.dev's `api.json` format instead of fetching models.dev. For runs without internet access, models it doesn't list, or several models in one run (`--agent-model`). Not with `TOKEN_COST_*`, which gives every model one price. |
 
 Some custom providers report cache reads but not cache writes.
 The real cost can then be higher than the estimate.

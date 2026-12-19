@@ -420,7 +420,8 @@ async fn main() -> Result<()> {
             cache_read: p.cache_read,
             cache_write: p.cache_write,
         }),
-        cost_estimated: runtime.config.token_cost_override.is_none(),
+        cost_estimated: runtime.config.token_cost_override.is_none()
+            && runtime.config.pricing_file.is_none(),
         alias: if runtime.config.token_cost_override.is_none() {
             flawrence_chat::model_pricing_alias(&parsed_agent.model).map(str::to_string)
         } else {
@@ -457,7 +458,9 @@ async fn main() -> Result<()> {
             );
         }
         if let Some(pricing) = flawrence_chat::model_pricing(&parsed_agent.model) {
-            let label = if runtime.config.token_cost_override.is_some() {
+            let label = if runtime.config.token_cost_override.is_some()
+                || runtime.config.pricing_file.is_some()
+            {
                 "Configured model cost"
             } else {
                 "Estimated model cost"
@@ -469,22 +472,26 @@ async fn main() -> Result<()> {
         } else {
             eprintln!("Estimated model cost: could not be looked up");
         }
-        if runtime.config.token_cost_override.is_none() {
+        if runtime.config.token_cost_override.is_none() && runtime.config.pricing_file.is_none() {
             eprintln!(
                 "{yellow}WARNING: Model costs are estimates and may differ from your provider's charges.{reset}"
             );
-        } else {
-            let cache_warning = if runtime
-                .config
-                .token_cost_override
-                .and_then(|cost| cost.cache_read_per_mtok)
-                .is_some()
-            {
-                "Configured costs price cache writes at $0, so totals may be understated."
-            } else {
-                "Configured costs price cache reads and writes at $0, so totals may be understated."
+        } else if let Some(cost) = runtime.config.token_cost_override {
+            let cache_warning = match (cost.cache_read_per_mtok, cost.cache_write_per_mtok) {
+                (Some(_), Some(_)) => None,
+                (Some(_), None) => Some(
+                    "Configured costs price cache writes at $0 (set TOKEN_COST_CACHE_WRITE), so totals may be understated.",
+                ),
+                (None, Some(_)) => Some(
+                    "Configured costs price cache reads at $0 (set TOKEN_COST_CACHE_READ), so totals may be understated.",
+                ),
+                (None, None) => Some(
+                    "Configured costs price cache reads and writes at $0, so totals may be understated.",
+                ),
             };
-            eprintln!("{yellow}WARNING: {cache_warning}{reset}");
+            if let Some(cache_warning) = cache_warning {
+                eprintln!("{yellow}WARNING: {cache_warning}{reset}");
+            }
         }
         if is_custom_provider {
             eprintln!(

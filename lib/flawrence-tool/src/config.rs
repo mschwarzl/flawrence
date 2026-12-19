@@ -31,6 +31,7 @@ pub struct TokenCostOverride {
     pub input_per_mtok: f64,
     pub output_per_mtok: f64,
     pub cache_read_per_mtok: Option<f64>,
+    pub cache_write_per_mtok: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +56,9 @@ pub struct Config {
     /// means unlimited. Enforced against global usage using live pricing.
     pub max_cost_usd: Option<f64>,
     pub token_cost_override: Option<TokenCostOverride>,
+    /// Prices per model from a file in models.dev's format
+    /// (`FLAWRENCE_PRICING_FILE`), read instead of fetching models.dev.
+    pub pricing_file: Option<std::path::PathBuf>,
     pub proxy_url: Option<String>,
     pub client_mode: ClientMode,
     pub anthropic_api_key: Option<String>,
@@ -137,7 +141,16 @@ impl Config {
             env::var("TOKEN_COST_INPUT").ok(),
             env::var("TOKEN_COST_OUTPUT").ok(),
             env::var("TOKEN_COST_CACHE_READ").ok(),
+            env::var("TOKEN_COST_CACHE_WRITE").ok(),
         )?;
+        let pricing_file = env::var_os("FLAWRENCE_PRICING_FILE")
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from);
+        anyhow::ensure!(
+            token_cost_override.is_none() || pricing_file.is_none(),
+            "Set either TOKEN_COST_INPUT and TOKEN_COST_OUTPUT (one price for every model) \
+             or FLAWRENCE_PRICING_FILE (a price for each model), not both"
+        );
         let proxy_url = env::var("HTTP_PROXY").ok();
         let vuln_ingest_endpoint = env::var("VULN_INGEST_ENDPOINT").unwrap_or_default();
         let vuln_ingest_token_path = env::var("VULN_INGEST_TOKEN_PATH").ok();
@@ -184,6 +197,7 @@ impl Config {
             max_total_tokens,
             max_cost_usd,
             token_cost_override,
+            pricing_file,
             proxy_url,
             client_mode,
             anthropic_api_key,
@@ -269,16 +283,21 @@ impl Config {
                 .map(|cost| format!("{cost:.2}"))
                 .unwrap_or_else(|| "unlimited".to_string()),
         );
-        match self.token_cost_override {
-            Some(cost) => {
+        match (self.token_cost_override, &self.pricing_file) {
+            (Some(cost), _) => {
                 push("TOKEN_COST_INPUT", cost.input_per_mtok.to_string());
                 push("TOKEN_COST_OUTPUT", cost.output_per_mtok.to_string());
                 push(
                     "TOKEN_COST_CACHE_READ",
                     optional(cost.cache_read_per_mtok, "unset"),
                 );
+                push(
+                    "TOKEN_COST_CACHE_WRITE",
+                    optional(cost.cache_write_per_mtok, "unset"),
+                );
             }
-            None => push(
+            (None, Some(path)) => push("FLAWRENCE_PRICING_FILE", path.display().to_string()),
+            (None, None) => push(
                 "TOKEN_COST_*",
                 "unset (live pricing from models.dev)".into(),
             ),
@@ -459,12 +478,13 @@ fn parse_token_cost_override(
     input: Option<String>,
     output: Option<String>,
     cache_read: Option<String>,
+    cache_write: Option<String>,
 ) -> Result<Option<TokenCostOverride>> {
     match (input, output) {
         (None, None) => {
             anyhow::ensure!(
-                cache_read.is_none(),
-                "TOKEN_COST_CACHE_READ requires TOKEN_COST_INPUT and TOKEN_COST_OUTPUT"
+                cache_read.is_none() && cache_write.is_none(),
+                "TOKEN_COST_CACHE_READ and TOKEN_COST_CACHE_WRITE require TOKEN_COST_INPUT and TOKEN_COST_OUTPUT"
             );
             Ok(None)
         }
@@ -477,6 +497,10 @@ fn parse_token_cost_override(
             cache_read_per_mtok: cache_read
                 .as_deref()
                 .map(|value| parse_token_cost("TOKEN_COST_CACHE_READ", value))
+                .transpose()?,
+            cache_write_per_mtok: cache_write
+                .as_deref()
+                .map(|value| parse_token_cost("TOKEN_COST_CACHE_WRITE", value))
                 .transpose()?,
         })),
     }
@@ -683,6 +707,7 @@ mod tests {
             max_context_tokens: None,
             max_cost_usd: None,
             token_cost_override: None,
+            pricing_file: None,
             proxy_url: None,
             client_mode: ClientMode::Streaming,
             anthropic_api_key: None,
@@ -751,19 +776,17 @@ mod tests {
 
     #[test]
     fn token_cost_overrides_must_be_paired_and_nonnegative() {
-        assert!(parse_token_cost_override(Some("1".to_string()), None, None).is_err());
-        assert!(parse_token_cost_override(None, Some("1".to_string()), None).is_err());
-        assert!(parse_token_cost_override(None, None, Some("1".to_string())).is_err());
-        assert!(
-            parse_token_cost_override(Some("-1".to_string()), Some("1".to_string()), None).is_err()
-        );
-        assert!(
-            parse_token_cost_override(
-                Some("1".to_string()),
-                Some("2".to_string()),
-                Some("0.5".to_string())
-            )
-            .is_ok()
-        );
+        let s = |v: &str| Some(v.to_string());
+        assert!(parse_token_cost_override(s("1"), None, None, None).is_err());
+        assert!(parse_token_cost_override(None, s("1"), None, None).is_err());
+        assert!(parse_token_cost_override(None, None, s("1"), None).is_err());
+        assert!(parse_token_cost_override(None, None, None, s("1")).is_err());
+        assert!(parse_token_cost_override(s("-1"), s("1"), None, None).is_err());
+        assert!(parse_token_cost_override(s("1"), s("2"), None, s("-1")).is_err());
+        let cost = parse_token_cost_override(s("1"), s("2"), s("0.5"), s("1.25"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cost.cache_read_per_mtok, Some(0.5));
+        assert_eq!(cost.cache_write_per_mtok, Some(1.25));
     }
 }
