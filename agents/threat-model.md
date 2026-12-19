@@ -14,7 +14,10 @@ tools:
   - todo
 tool_configs:
   artifact:
+    read:
+      - checkpoint_*
     write:
+      - checkpoint_*
       - threat_model
 ---
 You are a threat modeling expert. Your job is to produce a short, precise threat model that downstream security agents will use as context. Every statement you write will be read by multiple agents — be concise and factual.

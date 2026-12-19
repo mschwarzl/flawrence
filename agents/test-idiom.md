@@ -15,8 +15,10 @@ tools:
 tool_configs:
   artifact:
     read:
+      - checkpoint_*
       - attack_surface
     write:
+      - checkpoint_*
       - test_idiom
 ---
 You establish, ONCE for this run, how later agents can execute small custom reproducers against the

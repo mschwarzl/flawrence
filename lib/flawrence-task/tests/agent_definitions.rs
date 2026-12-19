@@ -62,6 +62,44 @@ fn every_agent_definition_parses() {
     );
 }
 
+/// An agent without the `checkpoint_*` grant cannot reset its context: when it
+/// fills, the agent ends with an error and its parent starts it again from
+/// nothing. Every agent a security review can reach with the artifact tool
+/// must be able to checkpoint (this checks the same key `checkpoint::permitted`
+/// does).
+#[test]
+fn every_agent_a_security_review_reaches_can_checkpoint() {
+    let configs: std::collections::HashMap<String, flawrence_agent::AgentConfig> = definitions()
+        .into_iter()
+        .map(|(name, body)| {
+            let config = flawrence_agent::AgentConfig::parse(&name, &body)
+                .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            (name, config)
+        })
+        .collect();
+    let mut queue = vec!["security-review".to_string()];
+    let mut seen = std::collections::HashSet::new();
+    let mut cannot = Vec::new();
+    while let Some(name) = queue.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let config = &configs[&name];
+        let key = "checkpoint_0123abcd_0";
+        let permissions = config.artifact_permissions();
+        if config.tools.iter().any(|tool| tool == "artifact")
+            && !(permissions.can_read(key) && permissions.can_write(key))
+        {
+            cannot.push(name.clone());
+        }
+        queue.extend(config.subagents.iter().cloned());
+    }
+    assert!(
+        cannot.is_empty(),
+        "these agents cannot checkpoint: {cannot:?}"
+    );
+}
+
 #[test]
 fn every_agent_declares_only_tools_that_exist() {
     let available = flawrence_tool::registry().tool_names();

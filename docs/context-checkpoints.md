@@ -18,6 +18,7 @@ Without it, agents only checkpoint at their normal points.
 
 `security-review` and `vulnerability-research` write a checkpoint after each batch of `spawn_task` or `report_finding` calls.
 They also write one when the context gets full.
+The other agents of a security review (`threat-model`, `attack-surface`, `test-idiom`, `vulnerability-validation` and `vulnerability-poc`) write one only when the context gets full.
 The runner estimates the size from the last reported token count, the new messages, `MAX_TOKENS` and 10% headroom.
 The estimate is conservative, so a checkpoint can come early.
 
