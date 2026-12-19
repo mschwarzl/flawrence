@@ -50,9 +50,59 @@ pub struct ToolCall {
     pub fn_arguments: Value,
 }
 
+impl ToolCall {
+    /// The arguments as the JSON object text a provider expects when the call
+    /// is sent back as history.
+    ///
+    /// Arguments that did not parse are kept as a string, so the tool's error
+    /// can quote them. Sent back like that, a server that renders them with a
+    /// chat template (llama.cpp, for one) rejects every later request of the
+    /// conversation. An object inside the string is sent as that object, and
+    /// anything else as `{}`: the tool's error already says what was wrong.
+    #[must_use]
+    pub fn replay_arguments(&self) -> String {
+        match &self.fn_arguments {
+            Value::Object(_) => self.fn_arguments.to_string(),
+            Value::String(text) if matches!(serde_json::from_str(text), Ok(Value::Object(_))) => {
+                text.clone()
+            }
+            _ => "{}".to_string(),
+        }
+    }
+}
+
 /// A tool response sent back to the model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolResponse {
     pub call_id: String,
     pub content: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn replay(arguments: Value) -> String {
+        ToolCall {
+            call_id: "call-1".to_string(),
+            fn_name: "report_finding".to_string(),
+            fn_arguments: arguments,
+        }
+        .replay_arguments()
+    }
+
+    #[test]
+    fn replayed_arguments_are_always_a_json_object() {
+        assert_eq!(replay(json!({"path": "a.rs"})), r#"{"path":"a.rs"}"#);
+        // The whole object arrived as a string; tools accept that.
+        assert_eq!(replay(json!(r#"{"path":"a.rs"}"#)), r#"{"path":"a.rs"}"#);
+        // Cut off mid-string, as one run saw it.
+        assert_eq!(
+            replay(json!(r###"{"description":"## Summary\nThe eval"###)),
+            "{}"
+        );
+        assert_eq!(replay(json!("[1]")), "{}");
+        assert_eq!(replay(Value::Null), "{}");
+    }
 }

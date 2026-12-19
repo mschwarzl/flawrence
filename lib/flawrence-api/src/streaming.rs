@@ -500,6 +500,7 @@ impl ChatClient for StreamingClient {
         let mut reasoning = String::new();
         let mut tool_calls: Vec<ToolCallAccumulator> = Vec::new();
         let mut usage: Option<Usage> = None;
+        let mut finished = false;
 
         let idle = stream_idle_timeout();
         let mut stalled = false;
@@ -533,6 +534,7 @@ impl ChatClient for StreamingClient {
                 // on the final chunk, after the content it truncated.
                 if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
                     truncated = reason == "length";
+                    finished = true;
                 }
                 let delta = &choice["delta"];
 
@@ -599,6 +601,21 @@ impl ChatClient for StreamingClient {
                      inference). Adjust via FLAWRENCE_STREAM_IDLE_TIMEOUT_SECS.",
                     self.provider.label(),
                     idle.as_secs()
+                ),
+                retryable: true,
+                billing_unknown: true,
+            }
+            .into());
+        }
+        // The SDK reports a dropped connection as a normal end of the stream.
+        // A whole reply ends with a finish reason (or at least its usage), so
+        // without either this is a fragment: an empty reply, half a sentence,
+        // or a tool call whose arguments stop mid-word.
+        if !finished && usage.is_none() {
+            return Err(StreamingRequestError {
+                message: format!(
+                    "{} stream ended before the reply was finished",
+                    self.provider.label()
                 ),
                 retryable: true,
                 billing_unknown: true,
@@ -1121,7 +1138,7 @@ fn serialize_messages(messages: &[ChatMessage], replay_reasoning: bool) -> Value
                             "type": "function",
                             "function": {
                                 "name": tc.fn_name,
-                                "arguments": tc.fn_arguments.to_string(),
+                                "arguments": tc.replay_arguments(),
                             }
                         })),
                         _ => None,
@@ -1201,7 +1218,7 @@ fn serialize_responses_input(messages: &[ChatMessage]) -> Result<Value> {
                             "type": "function_call",
                             "call_id": tool_call.call_id,
                             "name": tool_call.fn_name,
-                            "arguments": tool_call.fn_arguments.to_string(),
+                            "arguments": tool_call.replay_arguments(),
                         }));
                     }
                 }
@@ -1931,5 +1948,69 @@ mod truncation_signal {
         assert_eq!(reason(&done), Some(false));
         // Mid-stream chunks carry no finish reason and must not clear it.
         assert_eq!(reason(&mid), None);
+    }
+}
+
+#[cfg(test)]
+mod interrupted_stream {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// One reply from a local server that sends `chunks` and closes the
+    /// connection, as a dropped tunnel or proxy does.
+    async fn reply_to(chunks: &[Value]) -> Result<ChatResponse> {
+        let body: String = chunks
+            .iter()
+            .map(|chunk| format!("data: {chunk}\n\n"))
+            .collect();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            while !request.ends_with(b"}") {
+                let read = socket.read(&mut buffer).unwrap();
+                assert_ne!(read, 0, "the client closed before sending its request");
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let head =
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+            socket.write_all(head.as_bytes()).unwrap();
+            socket.write_all(body.as_bytes()).unwrap();
+        });
+        let client = StreamingClient::from_url("key".to_string(), url).unwrap();
+        let request = ChatRequest::new(vec![ChatMessage::user("hello")]);
+        let reply = client.chat_completion("model", request, None).await;
+        server.join().unwrap();
+        reply
+    }
+
+    fn tool_call_chunk() -> Value {
+        json!({"choices": [{"index": 0, "finish_reason": null, "delta": {"tool_calls": [{
+            "index": 0,
+            "id": "call-1",
+            "function": {"name": "report_finding", "arguments": "{\"description\":\"unpack"}
+        }]}}]})
+    }
+
+    #[tokio::test]
+    async fn a_reply_cut_off_in_transit_is_retried_not_accepted() {
+        for chunks in [vec![], vec![tool_call_chunk()]] {
+            let error = reply_to(&chunks).await.unwrap_err();
+            let error = error.downcast_ref::<StreamingRequestError>().unwrap();
+            assert!(error.retryable(), "{error}");
+            assert!(error.billing_unknown());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finish_reason_or_usage_marks_a_whole_reply() {
+        let text = json!({"choices": [{"index": 0, "delta": {"content": "done"}}]});
+        let finish = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
+        let usage = json!({"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}});
+        for end in [finish, usage] {
+            assert!(reply_to(&[text.clone(), end]).await.is_ok());
+        }
     }
 }

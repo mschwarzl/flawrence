@@ -408,7 +408,7 @@ fn serialize_messages(messages: &[ChatMessage]) -> Vec<WaiMessage> {
                             r#type: "function".to_string(),
                             function: WaiFunctionOut {
                                 name: tc.fn_name.clone(),
-                                arguments: tc.fn_arguments.to_string(),
+                                arguments: tc.replay_arguments(),
                             },
                         })
                         .collect();
