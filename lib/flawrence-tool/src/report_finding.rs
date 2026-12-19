@@ -25,6 +25,29 @@ pub struct ReportFindingArgs {
     pub line: Option<u32>,
 }
 
+/// The validator was cut off by the run's shutdown before it gave a verdict.
+/// Its reply is then the harness's cancellation notice, not a verdict, and the
+/// finding is unvalidated rather than failed.
+#[derive(Debug)]
+struct ValidationCancelled;
+
+impl std::fmt::Display for ValidationCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the run shut down before vulnerability-validation gave a verdict; \
+             the finding is unvalidated, not rejected",
+        )
+    }
+}
+
+impl std::error::Error for ValidationCancelled {}
+
+/// A reply that is not JSON while the run is shutting down is the
+/// cancellation notice of a validator that was cut off.
+fn was_cancelled(response: &str, shutting_down: bool) -> bool {
+    shutting_down && serde_json::from_str::<Value>(response).is_err()
+}
+
 /// Keep the verdict readable without pasting an entire validation essay back
 /// into the researcher's context.
 ///
@@ -154,6 +177,10 @@ impl ToolDef for ReportFindingArgs {
                     format!("Validate finding: {}", args.finding_key),
                 )
                 .await?;
+            let shutting_down = ctx.runtime.shutdown.at_least(crate::shutdown::CONSOLIDATE);
+            if was_cancelled(&output.response, shutting_down) {
+                return Err(ValidationCancelled.into());
+            }
             let validated: Value = serde_json::from_str(&output.response)
                 .with_context(|| "vulnerability-validation returned invalid JSON")?;
             let verdict = validated
@@ -198,9 +225,15 @@ impl ToolDef for ReportFindingArgs {
             Ok(result) => Ok(result),
             Err(error) => {
                 let error_key = format!("validation_error_{slug}");
+                let cancelled = error.is::<ValidationCancelled>();
+                let status = if cancelled {
+                    "validation_cancelled"
+                } else {
+                    "validation_failed"
+                };
                 let record = json!({
                     "finding_key": args.finding_key,
-                    "status": "validation_failed",
+                    "status": status,
                     "error": format!("{error:#}"),
                 });
                 let mut store = ctx.artifact_store.write().await;
@@ -211,7 +244,12 @@ impl ToolDef for ReportFindingArgs {
                         "json",
                     )
                     .map_err(anyhow::Error::msg)?;
-                Ok((format!("validation failed: {error_key}: {error:#}"), None))
+                let outcome = if cancelled {
+                    "validation cancelled"
+                } else {
+                    "validation failed"
+                };
+                Ok((format!("{outcome}: {error_key}: {error:#}"), None))
             }
         }
     }
@@ -220,6 +258,26 @@ impl ToolDef for ReportFindingArgs {
 #[cfg(test)]
 mod truncation_tests {
     use super::*;
+
+    /// In one run a validator seven steps into confirming a real bug was cut
+    /// off at the time box, and its cancellation notice was parsed as the
+    /// verdict: "vulnerability-validation returned invalid JSON".
+    #[test]
+    fn a_validator_cut_off_by_shutdown_is_cancelled_not_invalid() {
+        let notice = "Subagent 'vulnerability-validation' was cancelled before finishing: \
+                      the run is shutting down. Use the findings already gathered.";
+        assert!(was_cancelled(notice, true));
+        // A verdict that arrives as the run shuts down still counts.
+        assert!(!was_cancelled(
+            r#"{"verdict":"confirmed","reason":"ok"}"#,
+            true
+        ));
+        // Outside a shutdown, a reply that isn't JSON is a real failure.
+        assert!(!was_cancelled(notice, false));
+        let error: anyhow::Error = ValidationCancelled.into();
+        assert!(error.is::<ValidationCancelled>());
+        assert!(error.to_string().contains("unvalidated"));
+    }
 
     #[test]
     fn a_normal_verdict_is_passed_through_whole() {

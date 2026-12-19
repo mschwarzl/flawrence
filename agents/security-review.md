@@ -88,7 +88,7 @@ a successful PoC, or a passing patch verification, and do not change existing sc
 
 6. Wait for ALL research agents to complete. This implicitly waits for all validation agents they spawned.
 
-7. Use the `artifact` tool to list artifacts. Read all `finding_*`, `vulnerability_*`, `false_positive_*`, and `validation_error_*` artifacts. Every `finding_<slug>` must have exactly one terminal artifact: `vulnerability_<slug>`, `false_positive_<slug>`, or `validation_error_<slug>`. Report validation errors and unmatched findings as blocked; never silently omit them. Collect every rejected reason that starts with `requires-external-info:` for the final report.
+7. Use the `artifact` tool to list artifacts. Read all `finding_*`, `vulnerability_*`, `false_positive_*`, and `validation_error_*` artifacts. Every `finding_<slug>` must have exactly one terminal artifact: `vulnerability_<slug>`, `false_positive_<slug>`, or `validation_error_<slug>`. Report validation errors and unmatched findings as blocked; never silently omit them. A `validation_error_*` with status `validation_cancelled` was cut off by the run's shutdown: report that finding as unvalidated, not as failed. Collect every rejected reason that starts with `requires-external-info:` for the final report.
 
 8. For every confirmed `vulnerability_*`, launch a **vulnerability-poc** subagent. Pass ONLY the artifact key, e.g.: "Create PoC for: vulnerability_sqli_users_search". Wait for all to complete. Never create a `poc_*` artifact yourself and never accept a placeholder: the PoC agent must execute its proof and write either `STATUS: PASS` with evidence or `STATUS: FAIL` with the attempted reproducer and failure reason.
 
