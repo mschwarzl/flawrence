@@ -1477,49 +1477,55 @@ impl TaskLoop {
 
             if context_history.pending {
                 let text = response.content.first_text().unwrap_or_default();
-                let valid = checkpoint::validate(text).and_then(|()| {
-                    anyhow::ensure!(
-                        !response.truncated && tool_calls.is_empty(),
-                        "checkpoint must be complete JSON without tool calls"
-                    );
-                    Ok(())
-                });
-                if let Err(error) = valid {
-                    context_history.failures = context_history.failures.saturating_add(1);
-                    anyhow::ensure!(
-                        context_history.failures < 3,
-                        "Unable to checkpoint after 3 responses; original history preserved: {error}"
-                    );
-                    // No tools executed; discard only the unusable checkpoint reply.
-                    if self
-                        .task
-                        .messages
-                        .last()
-                        .is_some_and(|message| message.role == ChatRole::Assistant)
-                    {
-                        self.task.messages.pop();
+                let valid =
+                    checkpoint::check_reply(text, response.truncated, !tool_calls.is_empty());
+                // The record to save: the model's, or after its last failed try one
+                // the harness writes, so the agent carries on instead of ending.
+                let record = match valid {
+                    Ok(()) => Some(text.to_string()),
+                    Err(error) => {
+                        context_history.failures = context_history.failures.saturating_add(1);
+                        if context_history.failures >= checkpoint::MAX_CHECKPOINT_REPLIES {
+                            tracing::warn!(error = %error, "Unable to checkpoint after {} responses; saving a harness record that points at the archived history", checkpoint::MAX_CHECKPOINT_REPLIES);
+                            Some(checkpoint::fallback_record(&error))
+                        } else {
+                            // No tools executed; discard only the unusable checkpoint reply.
+                            if self
+                                .task
+                                .messages
+                                .last()
+                                .is_some_and(|message| message.role == ChatRole::Assistant)
+                            {
+                                self.task.messages.pop();
+                            }
+                            self.task.messages.push(ChatMessage::user(format!(
+                                "Checkpoint rejected: {error}. Return complete JSON only; shorten the text and use evidence references.")));
+                            None
+                        }
                     }
-                    self.task.messages.push(ChatMessage::user(format!(
-                        "Checkpoint rejected: {error}. Return complete JSON only; shorten the text and use evidence references.")));
-                } else {
+                };
+                if let Some(record) = record {
+                    let by_harness = context_history.failures >= checkpoint::MAX_CHECKPOINT_REPLIES;
                     let key = checkpoint::save_and_reset(
                         &mut self.task,
-                        text,
+                        &record,
                         context_history.generation,
                     )
                     .await?;
                     context_history.reset();
                     crate::logging::TaskContext::update_context_size(0);
                     shutdown_nudged = false;
-                    tracing::info!(artifact = %key, "Saved context checkpoint and reset working messages");
+                    tracing::info!(artifact = %key, by_harness, "Saved context checkpoint and reset working messages");
+                    let message = if by_harness {
+                        format!(
+                            "Context reset from checkpoint '{key}', written by the harness because the model could not write one"
+                        )
+                    } else {
+                        format!("Context reset from saved checkpoint '{key}'")
+                    };
                     self.task
                         .event_log
-                        .emit(
-                            &self.task.task_id,
-                            TaskEvent::Warning {
-                                message: format!("Context reset from saved checkpoint '{key}'"),
-                            },
-                        )
+                        .emit(&self.task.task_id, TaskEvent::Warning { message })
                         .await;
                 }
                 // A checkpoint is runtime bookkeeping, not another investigation iteration.

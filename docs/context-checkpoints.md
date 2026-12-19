@@ -22,6 +22,7 @@ The runner estimates the size from the last reported token count, the new messag
 The estimate is conservative, so a checkpoint can come early.
 
 The same model writes the checkpoint as a JSON record of at most 12,000 characters.
+It asks for low reasoning effort and up to 16,384 output tokens (`MAX_TOKENS` if that is lower), room for the record and the thinking before it.
 The record holds the finished work, the facts and their evidence, rejected ideas, open work and the next step.
 Checkpoints count toward the cost and token limits but not toward `MAX_ITERATIONS`.
 
@@ -38,7 +39,9 @@ The new conversation starts with the original instructions, the query and the pr
 The agent can read the history artifact when it needs a detail.
 Todos, workspaces, budgets and limits stay as they were.
 
-If the checkpoint is malformed or cannot be saved, the agent keeps its old conversation.
+If the record is malformed or cut off, the model is asked again.
+After three tries the runner writes a record of its own, with no summary, that sends the agent to the history artifact first, so the agent carries on instead of stopping.
+If the checkpoint cannot be saved, the agent keeps its old conversation.
 
 ## Using checkpoints in your own agent
 

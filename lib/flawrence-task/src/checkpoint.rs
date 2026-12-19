@@ -9,7 +9,14 @@ use serde_json::{Value, json};
 use crate::task::Task;
 
 const MAX_CHECKPOINT_CHARS: usize = 12_000;
-const CHECKPOINT_OUTPUT_TOKENS: u32 = 4096;
+/// Replies the model gets to write a valid record before the harness writes one.
+pub(crate) const MAX_CHECKPOINT_REPLIES: u32 = 3;
+/// How much of the last error the harness's record quotes.
+const MAX_FALLBACK_ERROR_CHARS: usize = 500;
+/// Room for the longest record even at one token per character, and for the
+/// thinking a reasoning model does before it, even at low effort. At 4096 a
+/// long record, or a short one after a long think, was cut off mid-JSON.
+const CHECKPOINT_OUTPUT_TOKENS: u32 = 16_384;
 
 pub(crate) const CHECKPOINT_REQUEST: &str = "Runtime checkpoint: pause the investigation and return \
     only the requested JSON progress record, not a final answer. No tools will execute in this step. \
@@ -120,7 +127,39 @@ fn parse_progress(text: &str) -> Result<Progress> {
     Ok(progress)
 }
 
-pub(crate) fn validate(text: &str) -> Result<()> {
+/// The record the harness saves when the model fails to write one: nothing in
+/// it is summarised, so its next action sends the agent to the archived
+/// conversation (named in the resume message). Todos and child statuses are
+/// saved with it as usual. Ending the agent instead lost proven findings, and
+/// when the orchestrator was the one failing, the whole run.
+pub(crate) fn fallback_record(error: &anyhow::Error) -> String {
+    let error: String = error
+        .to_string()
+        .chars()
+        .take(MAX_FALLBACK_ERROR_CHARS)
+        .collect();
+    json!({
+        "completed": [], "facts": [], "rejected": [], "pending": [], "artifacts": [],
+        "next_action": format!(
+            "The model could not write this checkpoint ({error}), so it holds no summary. \
+             Before anything else, read the archived history artifact to recover what was \
+             done and found, then continue the original assignment without repeating finished work."
+        ),
+    })
+    .to_string()
+}
+
+/// Whether a checkpoint reply can replace the history. A reply cut off by the
+/// token limit says so, rather than reading as invalid JSON.
+pub(crate) fn check_reply(text: &str, truncated: bool, has_tool_calls: bool) -> Result<()> {
+    ensure!(
+        !truncated,
+        "the reply was cut off at the output token limit before the JSON was complete"
+    );
+    ensure!(
+        !has_tool_calls,
+        "checkpoint must be complete JSON without tool calls"
+    );
     parse_progress(text).map(|_| ())
 }
 
@@ -451,6 +490,49 @@ Preserve the original policy.
         assert!(!history.under_pressure(10_000, 65_536, Some(524_288)));
         assert_eq!(history.generation, 1);
         assert!(!history.under_pressure(1_000_000, 65_536, Some(100_000)));
+    }
+
+    #[test]
+    fn a_cut_off_checkpoint_reply_is_reported_as_cut_off() {
+        let record = json!({"completed":[], "facts":[], "rejected":[], "pending":[], "artifacts":[], "next_action":"Read helper.rs"}).to_string();
+        let error = check_reply(&record[..20], true, false).unwrap_err();
+        assert!(error.to_string().contains("cut off"), "{error}");
+        assert!(check_reply(&record, false, true).is_err());
+        assert!(check_reply(&record, false, false).is_ok());
+    }
+
+    #[test]
+    fn checkpoint_output_holds_the_longest_record_and_follows_a_lower_max_tokens() {
+        assert!(CHECKPOINT_OUTPUT_TOKENS as usize >= MAX_CHECKPOINT_CHARS);
+        let large = ChatOptions::default().with_max_tokens(65_536);
+        assert_eq!(options(&large).max_tokens, Some(CHECKPOINT_OUTPUT_TOKENS));
+        let small = ChatOptions::default().with_max_tokens(2_000);
+        assert_eq!(options(&small).max_tokens, Some(2_000));
+    }
+
+    #[tokio::test]
+    async fn the_harness_record_saves_and_points_at_the_archived_history() {
+        let error = anyhow::anyhow!("{}", "cut off ".repeat(1_000));
+        let record = fallback_record(&error);
+        assert!(check_reply(&record, false, false).is_ok());
+        assert!(record.contains("archived history"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut task = task(dir.path());
+        let key = save_and_reset(&mut task, &record, 0).await.unwrap();
+        let resumed = task
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .first_text()
+            .unwrap_or_default()
+            .to_string();
+        assert!(resumed.contains(&format!("{key}_history")), "{resumed}");
+        assert!(
+            resumed.contains("could not write this checkpoint"),
+            "{resumed}"
+        );
     }
 
     #[test]
