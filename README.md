@@ -90,6 +90,7 @@ You can also pipe the query through stdin.
 To review a target several times, start separate runs with separate `--artifacts` directories.
 
 Each run writes its final report to `<session>_summary.md` in the artifacts directory.
+Empty model responses are logged with the conversation that led to them in `<session>_errors.log`, next to it.
 Findings never leave your machine unless you call `submit_finding` with `live=true` and set `FLAWRENCE_VULN_INGEST_LIVE=1`.
 The GitHub tools have the same kind of guard with `FLAWRENCE_GHSA_LIVE=1`.
 

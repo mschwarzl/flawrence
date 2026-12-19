@@ -682,7 +682,23 @@ impl TaskLoop {
         }
     }
 
-    fn log_invalid_response(messages: &[ChatMessage], response: &ChatResponse) -> Result<()> {
+    /// Where `log_invalid_response` appends: the run's artifacts folder when
+    /// `--artifacts` is set, else the system temp folder. Never the working
+    /// directory, which is the checkout under review: the log holds the whole
+    /// conversation, and a later agent or run would read it as part of the target.
+    fn error_log_path(
+        output_dir: Option<&std::path::Path>,
+        session_id: &str,
+    ) -> std::path::PathBuf {
+        let name = format!("{session_id}_errors.log");
+        output_dir.map_or_else(|| std::env::temp_dir().join(&name), |dir| dir.join(&name))
+    }
+
+    fn log_invalid_response(
+        path: &std::path::Path,
+        messages: &[ChatMessage],
+        response: &ChatResponse,
+    ) -> Result<()> {
         let log_entry = serde_json::json!({
             "timestamp": chrono::Utc::now().to_rfc3339(),
             "messages": messages,
@@ -696,7 +712,7 @@ impl TaskLoop {
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open("errors.log")?;
+            .open(path)?;
 
         writeln!(file, "{}", serde_json::to_string(&log_entry)?)?;
         Ok(())
@@ -1319,7 +1335,14 @@ impl TaskLoop {
                         }
 
                         // Log invalid response with full message history
-                        if let Err(e) = Self::log_invalid_response(&messages, &res) {
+                        let log_path = {
+                            let store = self.task.artifact_store.read().await;
+                            Self::error_log_path(
+                                store.output_dir().map(std::path::PathBuf::as_path),
+                                store.session_id(),
+                            )
+                        };
+                        if let Err(e) = Self::log_invalid_response(&log_path, &messages, &res) {
                             tracing::error!(error = ?e, "Failed to log invalid response");
                         }
 
@@ -2351,7 +2374,22 @@ fn rejected_tool_message(agent: &str, tool: &str, allowed: &[String], exists: bo
 
 #[cfg(test)]
 mod tests {
-    use super::{edit_distance, nearest_enum_value};
+    use super::{TaskLoop, edit_distance, nearest_enum_value};
+
+    /// The log of invalid responses holds the whole conversation, so it must
+    /// never land in the working directory, which is the checkout under review.
+    #[test]
+    fn error_log_goes_to_the_artifacts_folder_or_temp_never_the_working_directory() {
+        let artifacts = std::path::Path::new("/run/artifacts");
+        assert_eq!(
+            TaskLoop::error_log_path(Some(artifacts), "ab12cd34"),
+            artifacts.join("ab12cd34_errors.log")
+        );
+        assert_eq!(
+            TaskLoop::error_log_path(None, "ab12cd34"),
+            std::env::temp_dir().join("ab12cd34_errors.log")
+        );
+    }
 
     /// The exact enum slips observed in run 9's rejected submission. Each is a
     /// near-miss the model cannot fix from its own output alone.
