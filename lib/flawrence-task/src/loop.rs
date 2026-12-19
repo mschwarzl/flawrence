@@ -1358,6 +1358,10 @@ impl TaskLoop {
                             .or_else(|| {
                                 e.downcast_ref::<flawrence_api::streaming::StreamingRequestError>()
                                     .map(|err| err as &dyn ClassifiedError)
+                            })
+                            .or_else(|| {
+                                e.downcast_ref::<flawrence_api::ModelRefusal>()
+                                    .map(|err| err as &dyn ClassifiedError)
                             });
                         if let Some(classified) = classified {
                             // Read everything off the borrow up front (cloning

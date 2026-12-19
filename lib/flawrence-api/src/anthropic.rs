@@ -22,6 +22,40 @@ use flawrence_chat::{
 
 use crate::chat_client::ChatClient;
 
+/// Claude's safety classifiers declined the request (`stop_reason: "refusal"`).
+///
+/// The same conversation would be declined again, so this is never retried.
+/// It carries what the declined reply billed, so the budget still counts it.
+#[derive(Debug)]
+pub struct ModelRefusal {
+    /// The tokens the declined reply billed.
+    pub usage: Usage,
+}
+
+impl std::fmt::Display for ModelRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Claude declined this request (stop_reason \"refusal\"): its safety classifier \
+             stopped the reply. Sending the same conversation would be declined again, so this \
+             agent stops here.",
+        )
+    }
+}
+
+impl std::error::Error for ModelRefusal {}
+
+impl crate::retry::ClassifiedError for ModelRefusal {
+    fn is_retryable(&self) -> bool {
+        false
+    }
+    fn billing_unknown(&self) -> bool {
+        false
+    }
+    fn usage(&self) -> Option<&Usage> {
+        Some(&self.usage)
+    }
+}
+
 // ============================================================================
 // AnthropicClient
 // ============================================================================
@@ -480,6 +514,14 @@ fn parse_response(
         })
         .unwrap_or_default();
 
+    // A declined reply comes back as a normal 200 with whatever text came
+    // before the stop. Read as a reply it is either an empty response, nudged
+    // and resent ten times and declined each time, or a cut-off answer taken
+    // as the agent's final word. Neither says what happened.
+    if response.stop_reason.as_deref() == Some("refusal") {
+        return Err(ModelRefusal { usage }.into());
+    }
+
     Ok(ChatResponse {
         // Anthropic names the same condition `max_tokens`.
         truncated: response.stop_reason.as_deref() == Some("max_tokens"),
@@ -581,5 +623,34 @@ mod anthropicize_schema_tests {
         let converted = anthropicize_schema(&schema);
         assert_eq!(converted["type"], "string");
         assert_eq!(converted["enum"], json!(["on", "off"]));
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::{ModelRefusal, parse_response};
+    use crate::retry::ClassifiedError;
+
+    #[test]
+    fn a_declined_reply_is_an_error_that_is_not_retried_and_keeps_its_usage() {
+        let response: anthropic_async::types::messages::MessagesCreateResponse =
+            serde_json::from_value(serde_json::json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-5-5",
+                "content": [{"type": "text", "text": "I can help with part of"}],
+                "stop_reason": "refusal",
+                "usage": {"input_tokens": 1200, "output_tokens": 7}
+            }))
+            .unwrap();
+        let error = parse_response("anthropic/claude-haiku-5-5", response).unwrap_err();
+        let refusal = error
+            .downcast_ref::<ModelRefusal>()
+            .expect("a declined reply is a ModelRefusal");
+        assert!(!refusal.is_retryable());
+        assert_eq!(refusal.usage.prompt_tokens, Some(1200));
+        assert_eq!(refusal.usage.completion_tokens, Some(7));
+        assert!(error.to_string().contains("declined"));
     }
 }

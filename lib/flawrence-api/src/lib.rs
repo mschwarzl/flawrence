@@ -7,7 +7,7 @@ pub mod routing;
 pub mod streaming;
 pub mod strict;
 
-pub use anthropic::AnthropicClient;
+pub use anthropic::{AnthropicClient, ModelRefusal};
 pub use batch::BatchClient;
 pub use chat_client::ChatClient;
 pub use routing::RoutingClient;
