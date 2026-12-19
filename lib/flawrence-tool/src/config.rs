@@ -24,6 +24,8 @@ pub enum ClientMode {
 pub struct ProviderConfig {
     pub base_url: String,
     pub api_key: String,
+    /// From `_REASONING` and `_REASONING_LEVELS`; `None` keeps the default field.
+    pub reasoning: Option<flawrence_api::ReasoningField>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -155,6 +157,7 @@ impl Config {
         };
 
         let mut providers: HashMap<String, ProviderConfig> = HashMap::new();
+        let mut reasoning: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
         for (key, value) in env::vars() {
             let Some(rest) = key.strip_prefix("FLAWRENCE_PROVIDER_") else {
                 continue;
@@ -163,12 +166,24 @@ impl Config {
                 continue;
             };
             let name = name.to_lowercase();
-            let entry = providers.entry(name).or_default();
             match field {
-                "BASE_URL" => entry.base_url = value,
-                "API_KEY" => entry.api_key = value,
+                "REASONING" => reasoning.entry(name).or_default().0 = Some(value),
+                "REASONING_LEVELS" => reasoning.entry(name).or_default().1 = Some(value),
+                "BASE_URL" => providers.entry(name).or_default().base_url = value,
+                "API_KEY" => providers.entry(name).or_default().api_key = value,
                 _ => {}
             }
+        }
+        for (name, (mode, levels)) in reasoning {
+            let field =
+                flawrence_api::ReasoningField::from_env_values(mode.as_deref(), levels.as_deref())
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                            "FLAWRENCE_PROVIDER_{}_REASONING: {error}",
+                            name.to_uppercase()
+                        )
+                    })?;
+            providers.entry(name).or_default().reasoning = field;
         }
         providers.retain(|_, p| !p.base_url.is_empty() && !p.api_key.is_empty());
 
@@ -370,6 +385,10 @@ impl Config {
                 &format!("FLAWRENCE_PROVIDER_{}_API_KEY", name.to_uppercase()),
                 secret_state(Some(provider.api_key.as_str())),
             );
+            push(
+                &format!("FLAWRENCE_PROVIDER_{}_REASONING", name.to_uppercase()),
+                reasoning_label(provider.reasoning.as_ref()),
+            );
         }
 
         for name in EXTRA_ENV_SETTINGS {
@@ -412,6 +431,21 @@ fn optional_url(value: Option<&str>) -> String {
 }
 
 /// Report only whether a credential is configured, never its value.
+fn reasoning_label(field: Option<&flawrence_api::ReasoningField>) -> String {
+    use flawrence_api::ReasoningField;
+    match field {
+        None => "provider default".to_string(),
+        Some(ReasoningField::EnableThinking) => "enable_thinking".to_string(),
+        Some(ReasoningField::ReasoningEffort { levels }) if levels.is_empty() => {
+            "reasoning_effort".to_string()
+        }
+        Some(ReasoningField::ReasoningEffort { levels }) => {
+            format!("reasoning_effort ({})", levels.join(", "))
+        }
+        Some(ReasoningField::Off) => "off".to_string(),
+    }
+}
+
 fn secret_state(value: Option<&str>) -> String {
     match value {
         Some(value) if !value.trim().is_empty() => "set (redacted)".to_string(),
@@ -611,6 +645,9 @@ mod tests {
                 ProviderConfig {
                     base_url: "https://vllm.internal/v1".to_string(),
                     api_key: "provider-secret".to_string(),
+                    reasoning: Some(flawrence_api::ReasoningField::ReasoningEffort {
+                        levels: vec!["low".to_string(), "high".to_string()],
+                    }),
                 },
             )]),
             ..blank_config()
@@ -640,6 +677,9 @@ mod tests {
         assert!(rendered.contains("FLAWRENCE_PROVIDER_VLLM_API_KEY=set (redacted)"));
         assert!(rendered.contains("https://***@proxy.internal/v1"));
         assert!(rendered.contains("https://vllm.internal/v1"));
+        assert!(
+            rendered.contains("FLAWRENCE_PROVIDER_VLLM_REASONING=reasoning_effort (low, high)")
+        );
     }
 
     #[test]

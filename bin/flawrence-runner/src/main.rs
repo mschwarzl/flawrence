@@ -290,7 +290,8 @@ async fn main() -> Result<()> {
     for (name, provider_cfg) in &config.providers {
         let client =
             StreamingClient::from_url(provider_cfg.api_key.clone(), provider_cfg.base_url.clone())
-                .with_context(|| format!("Failed to create client for provider: {name}"))?;
+                .with_context(|| format!("Failed to create client for provider: {name}"))?
+                .with_reasoning(provider_cfg.reasoning.clone());
         router = router.with_provider(name.clone(), std::sync::Arc::new(client));
     }
 

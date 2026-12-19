@@ -14,6 +14,8 @@ The runner also loads `.env` from the working directory unless you pass `--no-do
 | `OPENCODE_ACCESS_TOKEN` | Token for an opencode gateway instead of an API key. It needs `FLAWRENCE_OPENAI_BASE_URL`. |
 | `FLAWRENCE_PROVIDER_<NAME>_BASE_URL` | Base URL of a custom OpenAI-compatible provider. It ends in `/v1`. |
 | `FLAWRENCE_PROVIDER_<NAME>_API_KEY` | Key for that provider, sent as a bearer token. |
+| `FLAWRENCE_PROVIDER_<NAME>_REASONING` | How that provider is told the reasoning effort: `enable_thinking` (the default), `reasoning_effort`, or `off` to send nothing. llama.cpp's server reads only `reasoning_effort`. |
+| `FLAWRENCE_PROVIDER_<NAME>_REASONING_LEVELS` | With `reasoning_effort`: the levels the server accepts, such as `low,high,xhigh`. A level it doesn't accept rounds up to the next one listed, or down to the highest. |
 | `FLAWRENCE_ANTHROPIC_BASE_URL` | Other base URL for Anthropic. |
 | `FLAWRENCE_OPENAI_BASE_URL` | Other HTTPS base URL for the `openai/` Responses client. |
 | `FLAWRENCE_WORKERS_AI_BASE_URL` | Other base URL for Workers AI. |

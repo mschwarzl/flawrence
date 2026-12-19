@@ -11,7 +11,7 @@ pub use anthropic::AnthropicClient;
 pub use batch::BatchClient;
 pub use chat_client::ChatClient;
 pub use routing::RoutingClient;
-pub use streaming::{OpenAiAuth, StreamingClient};
+pub use streaming::{OpenAiAuth, ReasoningField, StreamingClient};
 
 /// User-Agent string sent on every outbound HTTP request.
 pub const USER_AGENT: &str = "Flawrence/0.1";

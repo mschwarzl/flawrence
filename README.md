@@ -123,6 +123,15 @@ export FLAWRENCE_PROVIDER_VLLM_API_KEY=unused
 flawrence-runner --model vllm/Qwen/Qwen3-Coder --agent security-review --directory . "..."
 ```
 
+Flawrence sends a custom provider the reasoning effort as `enable_thinking`.
+llama.cpp's server reads `reasoning_effort` instead, and only the levels the model's chat template accepts (its `/props` lists them).
+Without these two lines, the server's own setting decides every call:
+
+```sh
+export FLAWRENCE_PROVIDER_LOCAL_REASONING=reasoning_effort
+export FLAWRENCE_PROVIDER_LOCAL_REASONING_LEVELS=low,high,xhigh
+```
+
 Do not name a custom provider `anthropic`, `openai` or `workers-ai`.
 The built-in prefixes win and your provider is never used.
 To reach api.openai.com over chat completions instead of the Responses API, call the provider `oai` or similar.

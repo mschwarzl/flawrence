@@ -160,11 +160,120 @@ pub enum OpenAiAuth {
     OpencodeToken(String),
 }
 
+/// Reasoning levels from least to most, as OpenAI-compatible servers name them.
+const REASONING_LEVELS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// How a custom provider is told the reasoning effort, when its default
+/// (`enable_thinking`) is not what the server reads.
+///
+/// llama.cpp's server, for one, reads only `reasoning_effort`, and only the
+/// levels the model's chat template accepts.
+///
+/// ```
+/// use flawrence_api::streaming::ReasoningField;
+///
+/// let field = ReasoningField::from_env_values(Some("reasoning_effort"), Some("low,high,xhigh"));
+/// assert_eq!(
+///     field,
+///     Ok(Some(ReasoningField::ReasoningEffort {
+///         levels: vec!["low".into(), "high".into(), "xhigh".into()]
+///     }))
+/// );
+/// assert_eq!(ReasoningField::from_env_values(None, None), Ok(None));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReasoningField {
+    /// A top-level `enable_thinking` carrying the level name.
+    EnableThinking,
+    /// The standard `reasoning_effort`. When `levels` is not empty, a requested
+    /// level the server does not accept rounds up to the next one listed, or
+    /// down to the highest one listed.
+    ReasoningEffort { levels: Vec<String> },
+    /// No reasoning field: the server's own setting decides.
+    Off,
+}
+
+impl ReasoningField {
+    /// Parse `FLAWRENCE_PROVIDER_<NAME>_REASONING` and `..._REASONING_LEVELS`.
+    /// `Ok(None)` keeps the provider's default.
+    ///
+    /// # Errors
+    ///
+    /// An unknown mode or level, or levels given without `reasoning_effort`.
+    pub fn from_env_values(
+        mode: Option<&str>,
+        levels: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let levels: Vec<String> = levels
+            .unwrap_or_default()
+            .split(',')
+            .map(|level| level.trim().to_lowercase())
+            .filter(|level| !level.is_empty())
+            .collect();
+        if let Some(unknown) = levels
+            .iter()
+            .find(|level| !REASONING_LEVELS.contains(&level.as_str()))
+        {
+            return Err(format!(
+                "unknown reasoning level '{unknown}'; use {}",
+                REASONING_LEVELS.join(", ")
+            ));
+        }
+        let field = match mode.map(|mode| mode.trim().to_lowercase()).as_deref() {
+            None | Some("") => None,
+            Some("enable_thinking") => Some(Self::EnableThinking),
+            Some("reasoning_effort") => Some(Self::ReasoningEffort { levels: Vec::new() }),
+            Some("off") => Some(Self::Off),
+            Some(other) => {
+                return Err(format!(
+                    "unknown reasoning field '{other}'; use enable_thinking, reasoning_effort or off"
+                ));
+            }
+        };
+        match field {
+            Some(Self::ReasoningEffort { .. }) => Ok(Some(Self::ReasoningEffort { levels })),
+            _ if !levels.is_empty() => {
+                Err("reasoning levels apply only with the reasoning_effort field".to_string())
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn apply(&self, body: &mut Value, effort: &ReasoningEffort) {
+        let level = effort_name(effort);
+        match self {
+            Self::EnableThinking => body["enable_thinking"] = json!(level),
+            Self::ReasoningEffort { levels } => {
+                body["reasoning_effort"] = json!(accepted_level(level, levels));
+            }
+            Self::Off => {}
+        }
+    }
+}
+
+/// The first of `levels` at or above `requested`, else the highest of them.
+/// No levels: `requested` unchanged.
+fn accepted_level<'a>(requested: &'a str, levels: &'a [String]) -> &'a str {
+    let rank = |level: &str| REASONING_LEVELS.iter().position(|known| *known == level);
+    let wanted = rank(requested).unwrap_or_default();
+    let ranked = levels
+        .iter()
+        .filter_map(|level| rank(level).map(|r| (r, level.as_str())));
+    ranked
+        .clone()
+        .filter(|(r, _)| *r >= wanted)
+        .min_by_key(|(r, _)| *r)
+        .or_else(|| ranked.max_by_key(|(r, _)| *r))
+        .map_or(requested, |(_, level)| level)
+}
+
 /// Chat client for Workers AI chat completions, OpenAI Responses and
 /// OpenAI-compatible providers, using SSE streaming to avoid upstream HTTP timeouts.
 pub struct StreamingClient {
     client: Client<Box<dyn OpenAIClientConfig>>,
     provider: StreamingProvider,
+    /// `None` sends the provider's default reasoning field.
+    reasoning: Option<ReasoningField>,
 }
 
 impl StreamingClient {
@@ -198,6 +307,7 @@ impl StreamingClient {
         Ok(Self {
             client,
             provider: StreamingProvider::WorkersAi,
+            reasoning: None,
         })
     }
 
@@ -223,7 +333,19 @@ impl StreamingClient {
         let client = Client::with_config(Box::new(config) as Box<dyn OpenAIClientConfig>)
             .with_http_client(http_client);
 
-        Ok(Self { client, provider })
+        Ok(Self {
+            client,
+            provider,
+            reasoning: None,
+        })
+    }
+
+    /// Send the reasoning effort in `reasoning` instead of the provider's
+    /// default field. `None` keeps the default.
+    #[must_use]
+    pub fn with_reasoning(mut self, reasoning: Option<ReasoningField>) -> Self {
+        self.reasoning = reasoning;
+        self
     }
 
     /// Create a streaming client for the OpenAI Responses API.
@@ -275,6 +397,7 @@ impl StreamingClient {
         Ok(Self {
             client,
             provider: StreamingProvider::OpenAi,
+            reasoning: None,
         })
     }
 
@@ -474,7 +597,10 @@ impl ChatClient for StreamingClient {
                 body["response_format"] = serialize_structured_output(output);
             }
             if let Some(ref effort) = opts.reasoning_effort {
-                apply_reasoning_effort(&mut body, effort, self.provider);
+                match &self.reasoning {
+                    Some(field) => field.apply(&mut body, effort),
+                    None => apply_reasoning_effort(&mut body, effort, self.provider),
+                }
             }
         }
 
@@ -1292,14 +1418,18 @@ fn serialize_responses_tools(tools: &[Tool]) -> Value {
     )
 }
 
-/// Apply reasoning effort settings to the request body.
-fn apply_reasoning_effort(body: &mut Value, effort: &ReasoningEffort, provider: StreamingProvider) {
-    let level = match effort {
+fn effort_name(effort: &ReasoningEffort) -> &'static str {
+    match effort {
         ReasoningEffort::Low => "low",
         ReasoningEffort::Medium => "medium",
         ReasoningEffort::High => "high",
         ReasoningEffort::Max => "max",
-    };
+    }
+}
+
+/// Apply reasoning effort settings to the request body.
+fn apply_reasoning_effort(body: &mut Value, effort: &ReasoningEffort, provider: StreamingProvider) {
+    let level = effort_name(effort);
     match provider {
         // Aqueduct rejects `reasoning_effort`, so retain `enable_thinking` on
         // the custom-provider path. `preserve_thinking` is a separate extension
@@ -1443,6 +1573,61 @@ mod tests {
         );
 
         assert_eq!(body, json!({ "enable_thinking": "high" }));
+    }
+
+    /// Qwen's chat template on llama.cpp takes low, high and xhigh, and its
+    /// server refuses any other level with an error.
+    #[test]
+    fn reasoning_effort_rounds_up_to_a_level_the_server_accepts() {
+        let field =
+            ReasoningField::from_env_values(Some("reasoning_effort"), Some("low, HIGH,xhigh"))
+                .unwrap()
+                .unwrap();
+        for (effort, sent) in [
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::Medium, "high"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Max, "xhigh"),
+        ] {
+            let mut body = json!({});
+            field.apply(&mut body, &effort);
+            assert_eq!(body, json!({ "reasoning_effort": sent }), "{effort:?}");
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_without_levels_sends_the_requested_level() {
+        let field = ReasoningField::from_env_values(Some("reasoning_effort"), None)
+            .unwrap()
+            .unwrap();
+        let mut body = json!({});
+        field.apply(&mut body, &ReasoningEffort::Medium);
+        assert_eq!(body, json!({ "reasoning_effort": "medium" }));
+    }
+
+    #[test]
+    fn reasoning_field_enable_thinking_and_off() {
+        let mut body = json!({});
+        ReasoningField::EnableThinking.apply(&mut body, &ReasoningEffort::Low);
+        assert_eq!(body, json!({ "enable_thinking": "low" }));
+
+        let mut body = json!({});
+        ReasoningField::Off.apply(&mut body, &ReasoningEffort::High);
+        assert_eq!(body, json!({}));
+    }
+
+    #[test]
+    fn reasoning_field_settings_that_cannot_work_are_refused() {
+        assert!(ReasoningField::from_env_values(Some("thinking"), None).is_err());
+        assert!(
+            ReasoningField::from_env_values(Some("reasoning_effort"), Some("low,huge")).is_err()
+        );
+        assert!(ReasoningField::from_env_values(None, Some("low,high")).is_err());
+        assert!(ReasoningField::from_env_values(Some("off"), Some("low")).is_err());
+        assert_eq!(
+            ReasoningField::from_env_values(Some(" OFF "), None),
+            Ok(Some(ReasoningField::Off))
+        );
     }
 
     #[test]
