@@ -221,6 +221,18 @@ impl ArtifactStore {
                 key
             ));
         }
+        // The same goes for a key that defaults to Markdown but was saved as
+        // JSON, such as a context checkpoint.
+        if self
+            .artifacts
+            .get(key)
+            .is_some_and(|entry| entry.extension == "json")
+        {
+            return Err(format!(
+                "Artifact '{}' holds JSON, which cannot be appended to. Write to a new key instead.",
+                key
+            ));
+        }
         let entry = self
             .artifacts
             .entry(key.to_string())
@@ -236,8 +248,12 @@ impl ArtifactStore {
         if !line.ends_with('\n') {
             entry.content.push('\n');
         }
-        let snapshot = entry.content.clone();
-        self.flush_to_disk(key, &snapshot, extension)?;
+        // The extension it was written with, not the key's default: otherwise
+        // the file already on disk goes stale next to a second one.
+        let ArtifactEntry {
+            content, extension, ..
+        } = entry.clone();
+        self.flush_to_disk(key, &content, &extension)?;
         Ok(())
     }
 
@@ -431,7 +447,7 @@ mod tests {
 
 #[cfg(test)]
 mod incremental {
-    use super::tests::test_store;
+    use super::{ArtifactStore, tests::test_store};
 
     /// An attack surface too large for one response was assembled in the
     /// agent's head and written once at the end -- so a run stopped partway
@@ -473,6 +489,46 @@ mod incremental {
                 "{managed}: {error}"
             );
         }
+    }
+
+    /// A context checkpoint is JSON under a key that defaults to Markdown.
+    /// Appending to one left the `.json` file as it was and wrote the text to a
+    /// second file, `.md`, for the same key.
+    #[test]
+    fn appending_to_a_saved_json_artifact_is_refused_and_leaves_it_whole() {
+        let directory = tempfile::tempdir().unwrap();
+        let shared = ArtifactStore::new_shared(Some(directory.path().to_path_buf()));
+        let mut store = shared.blocking_write();
+        store
+            .write_with_extension("checkpoint_task_0".into(), "{\"k\":1}".into(), "json")
+            .unwrap();
+
+        let error = store.append("checkpoint_task_0", "done").unwrap_err();
+
+        assert!(error.contains("new key"), "{error}");
+        assert_eq!(store.read("checkpoint_task_0").unwrap(), "{\"k\":1}");
+        let path = store.artifact_path("checkpoint_task_0").unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{\"k\":1}");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn append_saves_under_the_extension_the_artifact_was_written_with() {
+        let directory = tempfile::tempdir().unwrap();
+        let shared = ArtifactStore::new_shared(Some(directory.path().to_path_buf()));
+        let mut store = shared.blocking_write();
+        store
+            .write_with_extension("page".into(), "<p>one</p>".into(), "html")
+            .unwrap();
+
+        store.append("page", "<p>two</p>").unwrap();
+
+        let path = store.artifact_path("page").unwrap().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "<p>one</p>\n<p>two</p>\n"
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     /// Write-once is unchanged: append is the way to extend, not write.
